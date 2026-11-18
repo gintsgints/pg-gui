@@ -9,6 +9,11 @@
 //! against the seeded dead connection fails, and the failure is what lands
 //! in the log.
 //!
+//! The log belongs to the connection, not to a tab: `log_survives_*` and
+//! `log_follows_connection_switch` check that closing a tab mid-run, editing
+//! the connection, and switching away and back keep it (issue #37). Only the
+//! close scenario needs the database, for a run long enough to close under.
+//!
 //! The paging scenarios seed a `page_size` of [`PAGE_SIZE`] (and, for the
 //! cursor, a small `fetch_size`) so a short `generate_series` spans pages,
 //! and drive the pager under the grid by its buttons, which have no
@@ -363,6 +368,160 @@ fn grid_fetch_more_appends_rows() {
 
     app.click_pager(Pager::FetchMore);
     expect_rows_to(&mut app, 12);
+
+    app.quit();
+}
+
+/// The two dead connections the log-ownership scenarios switch between.
+const FIRST_URL: &str = "postgres://e2e@127.0.0.1:1/first";
+const SECOND_URL: &str = "postgres://e2e@127.0.0.1:1/second";
+
+/// How long a dialog takes to draw after the key that opens it; nothing
+/// outside the window reports it.
+const DIALOG_SETTLE: Duration = Duration::from_millis(500);
+
+/// A launch on [`FIRST_URL`], saved as `first` next to [`SECOND_URL`] as
+/// `second`, laid out for the results panel with one tab holding `script`.
+fn launch_on_first(script: &str) -> App {
+    App::launch_for_results_with(None, script, |seed| {
+        seed["connection_string"] = FIRST_URL.into();
+        seed["recent_connections"] = serde_json::json!([
+            { "name": "first", "url": FIRST_URL },
+            { "name": "second", "url": SECOND_URL },
+        ]);
+    })
+}
+
+/// The run header a cmd-enter on an untitled tab opens its log block with.
+const RUN_HEADER: &str = "── untitled · statement";
+/// The one a cmd-e on an untitled tab opens its block with.
+const EXPLAIN_HEADER: &str = "── untitled · Explaining statement";
+
+#[test]
+fn log_survives_closing_running_tab() {
+    let Some(url) = harness::require_database("results::log_survives_closing_running_tab") else {
+        return;
+    };
+    // A saved file tab, so closing it raises only the still-running prompt,
+    // not the unsaved-changes one. The notice comes after the sleep, i.e.
+    // after the tab is gone: it can only show if the log outlived the tab.
+    let script = "select pg_sleep(3);\n\
+                  do $$ begin raise notice 'e2e after close'; end $$;\n";
+    let mut app = App::launch_for_results_prepared(Some(&url), "select 'stays';", |dir, seed| {
+        let file = dir.join("running.sql");
+        std::fs::write(&file, script).expect("write seeded script");
+        let file = file.canonicalize().expect("canonicalize seeded script");
+        let file = file.to_str().expect("utf-8 temp path");
+        seed["tabs"] = serde_json::json!([
+            { "script": "select 'stays';", "file": null },
+            { "script": script, "file": file },
+        ]);
+        seed["active_tab"] = 1.into();
+    });
+
+    // Run both statements, close the tab while the first still sleeps, and
+    // take the prompt's Enter: close the tab, let the run finish.
+    app.send_keys(&[Mod::Cmd], 'a');
+    app.press(&[Mod::Cmd], Key::Return);
+    std::thread::sleep(Duration::from_millis(700));
+    app.send_keys(&[Mod::Cmd], 'w');
+    std::thread::sleep(DIALOG_SETTLE);
+    app.press(&[], Key::Return);
+    app.wait_for_config("the running tab closed", |c| {
+        c["tabs"].as_array().is_some_and(|tabs| tabs.len() == 1)
+    });
+
+    // The remaining tab shows the connection's log, the closed tab's block
+    // and its late notice included.
+    copy_until(
+        &mut app,
+        "the closed tab's late notice",
+        harness::DB_TIMEOUT,
+        sweep_log,
+        |copied| {
+            copied.contains("── running.sql · selection") && copied.contains("e2e after close")
+        },
+    );
+
+    app.quit();
+}
+
+#[test]
+fn log_follows_connection_switch() {
+    // The seeded connections are dead, so each run fails at once and leaves
+    // its header and the error in the log.
+    let mut app = launch_on_first("select 1;");
+    app.press(&[Mod::Cmd], Key::Return);
+    copy_until(
+        &mut app,
+        "first's run in the log",
+        harness::REACT_TIMEOUT,
+        sweep_log,
+        |copied| copied.contains(RUN_HEADER) && copied.contains("Connection refused"),
+    );
+
+    // Away to second: first's log is parked with its untitled tab, and
+    // second starts with a log of its own. An EXPLAIN there gives it a
+    // header first's log never had.
+    app.click_submenu("Connection", "Recent", "second");
+    app.wait_for_config("switched to second", |c| {
+        c["connection_string"] == SECOND_URL
+    });
+    app.type_text("select 2;");
+    app.send_keys(&[Mod::Cmd], 'e');
+    copy_until(
+        &mut app,
+        "second's log, without first's run",
+        harness::REACT_TIMEOUT,
+        sweep_log,
+        |copied| copied.contains(EXPLAIN_HEADER) && !copied.contains(RUN_HEADER),
+    );
+
+    // Back to first: its log comes back, and second's stays with second.
+    app.click_submenu("Connection", "Recent", "first");
+    app.wait_for_config("switched back to first", |c| {
+        c["connection_string"] == FIRST_URL
+    });
+    copy_until(
+        &mut app,
+        "first's log restored",
+        harness::REACT_TIMEOUT,
+        sweep_log,
+        |copied| copied.contains(RUN_HEADER) && !copied.contains(EXPLAIN_HEADER),
+    );
+
+    app.quit();
+}
+
+#[test]
+fn log_survives_connection_edit() {
+    let mut app = launch_on_first("select 1;");
+    app.press(&[Mod::Cmd], Key::Return);
+    copy_until(
+        &mut app,
+        "the run in the log",
+        harness::REACT_TIMEOUT,
+        sweep_log,
+        |copied| copied.contains(RUN_HEADER) && copied.contains("Connection refused"),
+    );
+    // The sweep's Escape shut the run's error dialog, so the menu below
+    // opens the connection dialog over a clear window.
+
+    // Re-pointing the connection we are on keeps its name, so it is an edit,
+    // not a switch: the log stays.
+    app.click_menu("Connection", "Edit Connection…");
+    app.fill_connection_dialog("first", &[(harness::Field::Database, "edited")]);
+    let edited = FIRST_URL.replace("/first", "/edited");
+    app.wait_for_config("the connection re-pointed", |c| {
+        c["connection_string"] == edited.as_str()
+    });
+    copy_until(
+        &mut app,
+        "the run still in the log",
+        harness::REACT_TIMEOUT,
+        sweep_log,
+        |copied| copied.contains(RUN_HEADER) && copied.contains("Connection refused"),
+    );
 
     app.quit();
 }
