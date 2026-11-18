@@ -83,6 +83,7 @@ impl PgGuiApp {
         // server-side cursor on that connection; scripts and DML run directly.
         let session = self.tabs[ix].session.take();
         self.start_progress(ix, scope, cx);
+        self.log_run_header(ix, scope);
         // The run streams its own result sets in; drop the previous Run's so
         // the selector only ever shows this one's.
         self.tabs[ix].result.results.clear();
@@ -202,6 +203,7 @@ impl PgGuiApp {
             "Explaining"
         };
         self.start_progress(ix, format!("{verb} {scope}"), cx);
+        self.log_run_header(ix, &format!("{verb} {scope}"));
         self.set_status(format!("{verb} {scope}…"), cx);
 
         cx.spawn_in(window, async move |this, cx| {
@@ -271,26 +273,25 @@ impl PgGuiApp {
         elapsed: std::time::Duration,
         cx: &mut Context<Self>,
     ) {
+        // `EXPLAIN (ANALYZE)` really runs the statement, so it raises whatever
+        // notices the statement does; they belong in the log like a Run's,
+        // whether or not the tab is still there to show the plan. A superseded
+        // run's notices describe the previous server, whose log is parked.
+        let mut session = session;
+        if epoch == self.db_epoch {
+            for notice in session.take_notices() {
+                self.push_log(tab_id, notice);
+            }
+        }
         let Some(ix) = self.settle_session(tab_id, epoch, session) else {
             return;
         };
-        // `EXPLAIN (ANALYZE)` really runs the statement, so it raises whatever
-        // notices the statement does; they belong in the log like a Run's.
-        let notices = self.tabs[ix]
-            .session
-            .as_mut()
-            .map(db::Session::take_notices)
-            .unwrap_or_default();
-        for notice in notices {
-            self.tabs[ix].result.log.push(SharedString::from(notice));
-        }
 
         let parsed = plan::parse(json, analyze, sql);
         let plan = match parsed {
             Ok(plan) => plan,
             Err(err) => {
-                let line = format!("EXPLAIN: {err}");
-                self.tabs[ix].result.log.push(SharedString::from(line));
+                self.push_log(tab_id, format!("EXPLAIN: {err}"));
                 self.bottom_view = BottomView::Log;
                 self.show_tab_result(ix, cx);
                 self.set_status("Could not read the plan — see the log", cx);
@@ -307,10 +308,7 @@ impl PgGuiApp {
             "{verb}: {} node(s), {} deep — {} in {elapsed:.0?}",
             plan.nodes, plan.depth, plan.summary,
         );
-        self.tabs[ix]
-            .result
-            .log
-            .push(SharedString::from(status.clone()));
+        self.push_log(tab_id, status.clone());
         self.tabs[ix].result.plan = Some(plan);
         // A new plan starts unzoomed; the old focus is a path into a tree that
         // no longer exists.
@@ -354,7 +352,7 @@ impl PgGuiApp {
     /// edits to one of them would run something other than what its editor
     /// shows; note that in the log rather than silently running the old
     /// text.
-    fn note_unsaved_scripts(&mut self, ix: usize, files: &[(String, PathBuf)]) {
+    fn note_unsaved_scripts(&mut self, tab_id: u64, files: &[(String, PathBuf)]) {
         let unsaved: Vec<String> = files
             .iter()
             .filter(|(_, path)| {
@@ -365,15 +363,17 @@ impl PgGuiApp {
             .map(|(label, _)| label.clone())
             .collect();
         for label in unsaved {
-            self.tabs[ix].result.log.push(SharedString::from(format!(
-                "note: {label} has unsaved edits in a tab — the file on disk is what runs"
-            )));
+            self.push_log(
+                tab_id,
+                format!("note: {label} has unsaved edits in a tab — the file on disk is what runs"),
+            );
         }
     }
 
     /// Run the scripts picked in the files panel, in tree order, on the
     /// active tab's session — so they see that tab's autocommit setting,
-    /// its open transaction, and report into its log next to ordinary Runs.
+    /// its open transaction, and report into the connection's log next to
+    /// ordinary Runs.
     /// Each file is a separate `Session::run`, headed by its own log line,
     /// and the batch stops at the first file that fails (like
     /// `psql -v ON_ERROR_STOP=1`, which is how `sql/00-run-init.sh` applies
@@ -550,10 +550,11 @@ impl PgGuiApp {
         let epoch = self.db_epoch;
         let session = self.tabs[ix].session.take();
         self.start_progress(ix, format!("{count} script(s)"), cx);
+        self.log_run_header(ix, &format!("{count} script(s)"));
         self.tabs[ix].result.results.clear();
         self.tabs[ix].result.selected = 0;
         self.tabs[ix].result.has_more = false;
-        self.note_unsaved_scripts(ix, &files);
+        self.note_unsaved_scripts(tab_id, &files);
         // The per-file lines are the point of a batch; show the log rather
         // than whatever table the tab was left on, and reveal the panel if
         // it was hidden — otherwise the run reports into nothing visible.
@@ -649,9 +650,10 @@ impl PgGuiApp {
         Some(ix)
     }
 
-    /// Apply one streamed run event to its tab: a log line, or a result set
-    /// that joins the selector and is shown right away, so a long block's
-    /// output appears statement by statement instead of all at the end.
+    /// Apply one streamed run event: a log line for the connection's log, or
+    /// progress or a result set for its tab — a set joins the selector and is
+    /// shown right away, so a long block's output appears statement by
+    /// statement instead of all at the end.
     fn on_run_event(
         &mut self,
         tab_id: u64,
@@ -662,39 +664,48 @@ impl PgGuiApp {
         if epoch != self.db_epoch {
             return;
         }
-        let Some(ix) = self.tab_index_by_id(tab_id) else {
-            return;
-        };
+        let ix = self.tab_index_by_id(tab_id);
         let mut rows = false;
         let mut logged = false;
         match event {
+            // The log belongs to the connection, so a line still lands when
+            // the tab that started the run has been closed.
+            db::RunEvent::Log(line) | db::RunEvent::Notice(line) => {
+                self.push_log(tab_id, line);
+                logged = true;
+            }
             // Progress, not output: these move the status bar's indicator on
             // and stay out of the message log.
             db::RunEvent::Statement { n, total } => {
-                if let Some(progress) = self.tabs[ix].progress.as_mut() {
+                if let Some(progress) = ix.and_then(|ix| self.tabs[ix].progress.as_mut()) {
                     progress.statement = Some((n, total));
                 }
             }
             db::RunEvent::File(label) => {
-                if let Some(progress) = self.tabs[ix].progress.as_mut() {
+                if let Some(progress) = ix.and_then(|ix| self.tabs[ix].progress.as_mut()) {
                     progress.file = Some(SharedString::from(label));
                     // Each file numbers its statements from 1 again; drop the
                     // previous file's count until this one announces its first.
                     progress.statement = None;
                 }
             }
-            db::RunEvent::Log(line) | db::RunEvent::Notice(line) => {
-                self.tabs[ix].result.log.push(SharedString::from(line));
-                logged = true;
-            }
             db::RunEvent::Result(set) => {
+                let Some(ix) = ix else {
+                    return;
+                };
                 rows = !set.rows.is_empty();
                 let result = &mut self.tabs[ix].result;
                 result.selected = result.results.len();
                 result.results.push(set);
             }
         }
-        if ix == self.active_tab {
+        let Some(ix) = ix else {
+            cx.notify();
+            return;
+        };
+        // A log line leaves the table as it was; the Log view reads the
+        // connection's log directly.
+        if ix == self.active_tab && !logged {
             self.show_tab_result(ix, cx);
         }
         // Reveal the results panel (cmd-3) when a statement returns rows so
@@ -750,6 +761,18 @@ impl PgGuiApp {
         elapsed: std::time::Duration,
         cx: &mut Context<Self>,
     ) {
+        if epoch == self.db_epoch && self.tab_index_by_id(tab_id).is_none() {
+            // Its tab was closed with the run left to finish; the lines are
+            // in the connection's log, and the session goes with the tab.
+            if run.schema_changed {
+                self.invalidate_lsp_schema();
+            }
+            self.set_status(
+                format!("{scope} finished in {elapsed:.0?} after its tab was closed — see the log"),
+                cx,
+            );
+            return;
+        }
         let Some(ix) = self.settle_session(tab_id, epoch, session) else {
             return;
         };
@@ -800,22 +823,34 @@ impl PgGuiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(ix) = self.tab_index_by_id(tab_id) {
-            self.tabs[ix].running = false;
-            self.clear_progress(ix);
-            self.tabs[ix].cancel = None;
-            self.tabs[ix].session = session.filter(|s| epoch == self.db_epoch && !s.is_closed());
-            let result = &mut self.tabs[ix].result;
-            // The statements that did run were logged as they went; the error
-            // closes the log off. Their result sets stay on the selector.
-            result.log.push(SharedString::from(err.to_string()));
-            result.has_more = false;
-            if ix == self.active_tab {
-                // Switch to the log so the error line the run just appended is
-                // visible instead of hiding behind the table.
-                self.reveal_bottom_view(BottomView::Log, cx);
-                self.show_tab_result(ix, cx);
-            }
+        if epoch != self.db_epoch {
+            // Superseded by a connection switch, which already reset the
+            // tab: the error is about a server the window has left, so it
+            // stays out of this connection's log.
+            self.show_query_error(err, window, cx);
+            return;
+        }
+        // The statements that did run were logged as they went; the error
+        // closes the log off. Their result sets stay on the selector.
+        self.push_log(tab_id, err.to_string());
+        let Some(ix) = self.tab_index_by_id(tab_id) else {
+            // Its tab was closed mid-run — stopped, or left to finish. The
+            // line above is where the failure is kept; a dialog over a tab
+            // that is no longer there would only puzzle.
+            let summary = err.lines().next().unwrap_or_default();
+            self.set_status(format!("Error after its tab was closed: {summary}"), cx);
+            return;
+        };
+        self.tabs[ix].running = false;
+        self.clear_progress(ix);
+        self.tabs[ix].cancel = None;
+        self.tabs[ix].session = session.filter(|s| !s.is_closed());
+        self.tabs[ix].result.has_more = false;
+        if ix == self.active_tab {
+            // Switch to the log so the error line the run just appended is
+            // visible instead of hiding behind the table.
+            self.reveal_bottom_view(BottomView::Log, cx);
+            self.show_tab_result(ix, cx);
         }
         self.show_query_error(err, window, cx);
     }
@@ -839,6 +874,16 @@ impl PgGuiApp {
             return;
         };
         self.set_status("Cancelling…", cx);
+        Self::cancel_in_background(token, window, cx);
+    }
+
+    /// Cancel the query `token` belongs to, over a side connection opened off
+    /// the UI thread. A failure is reported in the status bar.
+    pub(in crate::app) fn cancel_in_background(
+        token: postgres::CancelToken,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn_in(window, async move |this, cx| {
             let result = cx.background_spawn(async move { db::cancel(&token) }).await;
             if let Err(err) = result {
@@ -921,11 +966,11 @@ impl PgGuiApp {
                     let Some(ix) = this.settle_session(tab_id, epoch, session) else {
                         return;
                     };
+                    for notice in notices {
+                        this.push_log(tab_id, notice);
+                    }
                     let fetched = rows.len();
                     let result = &mut this.tabs[ix].result;
-                    result
-                        .log
-                        .extend(notices.into_iter().map(SharedString::from));
                     // Only a lone statement pages, so the cursor's rows
                     // belong to the one result set the run produced.
                     let total = match result.results.last_mut() {

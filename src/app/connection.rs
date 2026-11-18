@@ -2,6 +2,7 @@
 //! and switching — which parks one connection's untitled tabs and output and
 //! brings back the next one's.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::rc::Rc;
 
@@ -20,6 +21,7 @@ use gpui_component::{
     v_flex,
 };
 
+use crate::app::output::retag_log;
 use crate::app::{
     ParkedResults, PgGuiApp, default_conn, mask_credentials, percent_decode, percent_encode,
     record_recent,
@@ -747,8 +749,8 @@ impl PgGuiApp {
     /// Move the untitled tabs and the query output from `previous` into the
     /// park, then bring back whatever `key` last had. Both are
     /// [`config::connection_key`]s, not urls. The tabs backed by a file stay
-    /// open throughout — only their results, log and plan are swapped, since
-    /// those describe the server that produced them.
+    /// open throughout — only their results and plans, and the connection's
+    /// log, are swapped, since those describe the server that produced them.
     pub(in crate::app) fn swap_connection_tabs(
         &mut self,
         previous: &str,
@@ -793,11 +795,12 @@ impl PgGuiApp {
                 let tab = self.tabs.remove(ix);
                 let script = self.config.tabs.remove(ix).script;
                 parked.push(config::ParkedTab { script, index: ix });
-                results.untitled.push(tab.result);
+                results.untitled.push((tab.id, tab.result));
             }
         }
         parked.reverse();
         results.untitled.reverse();
+        results.log = std::mem::take(&mut self.conn_log);
         self.config.parked_tabs.insert(key.to_string(), parked);
         self.parked_results.insert(key.to_string(), results);
     }
@@ -810,6 +813,8 @@ impl PgGuiApp {
         // The two lists only line up when they were parked together; an
         // externally edited config can leave the scripts without their output.
         let aligned = results.untitled.len() == parked.len();
+        // A restored tab is a new tab with a new id; its log lines follow it.
+        let mut ids = HashMap::new();
         for (n, tab) in parked.into_iter().enumerate() {
             let ix = self.insert_tab_at(
                 tab.index,
@@ -822,7 +827,9 @@ impl PgGuiApp {
                 cx,
             );
             if aligned {
-                self.tabs[ix].result = std::mem::take(&mut results.untitled[n]);
+                let (id, result) = std::mem::take(&mut results.untitled[n]);
+                ids.insert(id, self.tabs[ix].id);
+                self.tabs[ix].result = result;
             }
         }
         for tab in &mut self.tabs {
@@ -832,6 +839,13 @@ impl PgGuiApp {
                 tab.result = result;
             }
         }
+        // Usually the log is empty here, parked a moment ago; when the
+        // previous connection had no key to park under, its lines carry over
+        // like its tabs do, after the older ones coming back.
+        let mut log = results.log;
+        retag_log(&mut log, &ids);
+        log.extend(std::mem::take(&mut self.conn_log));
+        self.conn_log = log;
     }
 
     /// Bring the scripts parked under `key` into the tab bar without touching

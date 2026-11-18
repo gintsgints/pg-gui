@@ -5,8 +5,7 @@ use std::rc::Rc;
 
 use futures::StreamExt as _;
 use gpui::{
-    App, AppContext as _, Context, Entity, ParentElement as _, SharedString, Styled as _, Window,
-    div, px,
+    App, AppContext as _, Context, Entity, ParentElement as _, Styled as _, Window, div, px,
 };
 use gpui_component::{
     ActiveTheme as _, WindowExt as _,
@@ -268,13 +267,11 @@ impl PgGuiApp {
             }
             debug::DebugEvent::Output(output) => dbg.output = Some(output),
             // The debug panel replaces the results table, so a notice raised
-            // mid-step goes to the launching tab's message log, where the
-            // Run path's notices land too.
+            // mid-step goes to the connection's message log, tagged with the
+            // launching tab, where the Run path's notices land too.
             debug::DebugEvent::Notice(line) => {
                 let tab_id = dbg.tab_id;
-                if let Some(ix) = self.tab_index_by_id(tab_id) {
-                    self.tabs[ix].result.log.push(SharedString::from(line));
-                }
+                self.push_log(tab_id, line);
             }
             debug::DebugEvent::Error(err) => {
                 dbg.output = Some(err.clone());

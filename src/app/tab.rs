@@ -1,7 +1,7 @@
 //! Editor tabs: the per-tab state (buffer, file, session, last output) and
 //! the lifecycle that builds, activates, closes and tracks them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
@@ -19,7 +19,7 @@ use gpui_component::{
     v_flex,
 };
 
-use super::{PgGuiApp, file_mtime};
+use super::{BottomView, PgGuiApp, file_mtime};
 use crate::{
     CloseTab, NextTab, PrevTab, Quit, config, db, definitions, highlight, lsp, plan, statement,
 };
@@ -88,9 +88,13 @@ pub(super) struct EditorTab {
     pub(super) progress: Option<RunProgress>,
     /// Cancels the in-flight query; set while `running`, taken by Cancel.
     pub(super) cancel: Option<postgres::CancelToken>,
+    /// The user chose to close this tab and let its in-flight run finish.
+    /// Every other close of a running tab cancels the run first (see
+    /// [`PgGuiApp::close_tab_at`]); reset whenever a new run starts.
+    pub(super) keep_running_on_close: bool,
     /// This tab's last query output, mirrored into the shared results table
-    /// and log view while the tab is active and restored when it is
-    /// reactivated.
+    /// while the tab is active and restored when it is reactivated. Its
+    /// messages go to the connection's log instead, which outlives the tab.
     pub(super) result: TabResult,
 }
 
@@ -129,8 +133,8 @@ impl RunProgress {
     }
 }
 
-/// A tab's last query output, mirrored into the shared results table and
-/// log view when the tab is active.
+/// A tab's last query output, mirrored into the shared results table when
+/// the tab is active.
 #[derive(Default)]
 pub(super) struct TabResult {
     /// One entry per statement of the last Run that returned rows, in the
@@ -141,11 +145,9 @@ pub(super) struct TabResult {
     /// The cursor is still open on the tab's session, so Fetch More is valid.
     /// Only a lone statement pages, so it always belongs to the last set.
     pub(super) has_more: bool,
-    /// Per-statement messages, shown in the Log view.
-    pub(super) log: Vec<SharedString>,
     /// The last `EXPLAIN` this tab ran, drawn as a flame graph in the Plan
-    /// view. Kept per tab like the rows and the log, so switching tabs brings
-    /// each one's own plan back.
+    /// view. Kept per tab like the rows, so switching tabs brings each one's
+    /// own plan back.
     pub(super) plan: Option<plan::Plan>,
     /// The plan frame the flame graph is zoomed to. The chart derives the
     /// ancestor rows, the zoomed domain and the way back out from this one
@@ -169,11 +171,23 @@ impl TabResult {
 /// across a restart.
 #[derive(Default)]
 pub(super) struct ParkedResults {
-    /// Output of the parked untitled tabs, positionally aligned with that
-    /// connection's `config::ParkedTab` list.
-    pub(super) untitled: Vec<TabResult>,
+    /// Output of the parked untitled tabs, with the id each had, positionally
+    /// aligned with that connection's `config::ParkedTab` list. A restored tab
+    /// gets a fresh id, so the old one is what re-tags its log lines.
+    pub(super) untitled: Vec<(u64, TabResult)>,
     /// Output of the tabs that stayed open across the switch, keyed by file.
     pub(super) files: HashMap<PathBuf, TabResult>,
+    /// The connection's message log.
+    pub(super) log: VecDeque<LogLine>,
+}
+
+/// One line of a connection's message log, tagged with the tab whose work
+/// wrote it. The tab may be gone by now: the log outlives it, so a run whose
+/// tab was closed keeps reporting.
+#[derive(Clone)]
+pub(super) struct LogLine {
+    pub(super) tab: u64,
+    pub(super) text: SharedString,
 }
 
 impl PgGuiApp {
@@ -282,6 +296,7 @@ impl PgGuiApp {
             running: false,
             progress: None,
             cancel: None,
+            keep_running_on_close: false,
             result: TabResult::default(),
         }
     }
@@ -342,6 +357,7 @@ impl PgGuiApp {
         cx: &mut Context<Self>,
     ) {
         self.tabs[ix].running = true;
+        self.tabs[ix].keep_running_on_close = false;
         self.tabs[ix].progress = Some(RunProgress::new(scope));
         self.start_progress_tick(cx);
     }
@@ -428,8 +444,7 @@ impl PgGuiApp {
             .is_some_and(|tab| tab.session.as_ref().is_some_and(db::Session::in_txn))
     }
 
-    /// Mirror the tab's stored result and log into the shared results table
-    /// and Log view.
+    /// Mirror the tab's stored result into the shared results table.
     pub(super) fn show_tab_result(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(ix) else {
             return;
@@ -438,17 +453,6 @@ impl PgGuiApp {
             || (Vec::new(), db::Rows::new()),
             |set| (set.columns.clone(), set.rows.clone()),
         );
-        // A run appends to the log a line at a time; the scroll offset stays
-        // where it was, so without this the new lines pile up below the
-        // viewport and a long script's log stops being live. Follow the
-        // bottom only when the view is already there, so a user who scrolled
-        // up to read an earlier statement is not yanked back down by the
-        // next one.
-        let follow = tab.result.log.len() != self.log.len() && self.log_at_bottom();
-        self.log = tab.result.log.clone();
-        if follow {
-            self.log_scroll.scroll_to_bottom();
-        }
         self.results.update(cx, |table, cx| {
             table.delegate_mut().set_data(columns, rows, cx);
             table.refresh(cx);
@@ -513,7 +517,7 @@ impl PgGuiApp {
         }
         self.active_tab = ix;
         self.config.active_tab = ix;
-        // Swap the shared results/log view over to this tab's own output.
+        // Swap the shared results view over to this tab's own output.
         self.show_tab_result(ix, cx);
         let editor = self.editor();
         editor.update(cx, |state, cx| {
@@ -533,11 +537,23 @@ impl PgGuiApp {
     }
 
     /// Close a tab; the last one is replaced with a fresh empty script.
+    ///
+    /// A run still in flight on it is cancelled unless the user chose to let
+    /// it finish ([`EditorTab::keep_running_on_close`]): either way its lines
+    /// keep landing in the connection's log, but a run nobody asked to keep
+    /// should not go on executing on the server behind a tab that is gone.
     pub(super) fn close_tab_at(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(ix);
+        let tab = self.tabs.remove(ix);
+        if tab.running
+            && !tab.keep_running_on_close
+            && let Some(token) = tab.cancel
+        {
+            self.push_log(tab.id, "cancelling: the tab was closed");
+            Self::cancel_in_background(token, window, cx);
+        }
         self.config.tabs.remove(ix);
         if self.tabs.is_empty() {
             self.add_tab(String::new(), None, window, cx);
@@ -555,8 +571,9 @@ impl PgGuiApp {
         self.request_close_tab(self.active_tab, window, cx);
     }
 
-    /// Close a tab, but prompt first when it has an open transaction (which
-    /// closing would roll back) or unsaved edits.
+    /// Close a tab, but prompt first when it has work in flight (which
+    /// closing would stop), an open transaction (which closing would roll
+    /// back) or unsaved edits.
     pub(super) fn request_close_tab(
         &mut self,
         ix: usize,
@@ -566,7 +583,12 @@ impl PgGuiApp {
         if ix >= self.tabs.len() {
             return;
         }
-        if self.tabs[ix]
+        // A running tab's session is out on the worker, so the transaction
+        // check below cannot see it; this prompt says what closing does to
+        // that transaction instead.
+        if self.tabs[ix].running {
+            self.prompt_running_before_close(ix, window, cx);
+        } else if self.tabs[ix]
             .session
             .as_ref()
             .is_some_and(db::Session::in_txn)
@@ -606,6 +628,120 @@ impl PgGuiApp {
                     .tabs
                     .get(ix)
                     .is_some_and(|cfg| !cfg.script.trim().is_empty()))
+    }
+
+    /// Ask before closing a tab with work in flight: stop it, or close the tab
+    /// and let the run finish into the connection's log. Letting it finish is
+    /// only offered under autocommit — otherwise the run ends inside a
+    /// transaction with no tab left to commit it, and dropping the session
+    /// rolls it back, which is what stopping does anyway.
+    fn prompt_running_before_close(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let name = self.tab_label(ix);
+        let tab = &self.tabs[ix];
+        let scope = tab
+            .progress
+            .as_ref()
+            .map_or_else(|| "a query".into(), |progress| progress.scope.clone());
+        let autocommit = tab.autocommit;
+        let message = if autocommit {
+            format!(
+                "“{name}” is still running {scope}. Stop it, or close the tab and let it \
+                 finish — its messages stay in the connection's log either way. Statements \
+                 that already ran stay committed."
+            )
+        } else {
+            format!(
+                "“{name}” is still running {scope} inside a transaction. Closing the tab \
+                 stops the run and rolls the transaction back."
+            )
+        };
+        let app = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (keep, stop) = (app.clone(), app.clone());
+            // Enter takes the choice that loses nothing, where there is one.
+            // The dialog is closed by hand rather than by returning `true`:
+            // closing the tab can open the unsaved-changes prompt, which the
+            // dialog's own close would then shut.
+            let dialog = if autocommit {
+                let keep = app.clone();
+                dialog.on_ok(move |_, window, cx| {
+                    window.close_dialog(cx);
+                    keep.update(cx, |this, cx| this.close_keeping_run(ix, window, cx))
+                        .ok();
+                    false
+                })
+            } else {
+                dialog
+            };
+            let mut buttons = h_flex().gap_2().justify_end().child(
+                Button::new("cancel")
+                    .label("Cancel")
+                    .on_click(|_, window, cx| {
+                        window.close_dialog(cx);
+                    }),
+            );
+            if autocommit {
+                buttons = buttons.child(
+                    Button::new("keep")
+                        .outline()
+                        .label("Close, Keep Running")
+                        .on_click(move |_, window, cx| {
+                            window.close_dialog(cx);
+                            keep.update(cx, |this, cx| this.close_keeping_run(ix, window, cx))
+                                .ok();
+                        }),
+                );
+            }
+            buttons = buttons.child(
+                Button::new("stop")
+                    .danger()
+                    .label(if autocommit {
+                        "Stop & Close"
+                    } else {
+                        "Roll Back & Close"
+                    })
+                    .on_click(move |_, window, cx| {
+                        window.close_dialog(cx);
+                        stop.update(cx, |this, cx| {
+                            if let Some(tab) = this.tabs.get_mut(ix) {
+                                tab.keep_running_on_close = false;
+                            }
+                            this.after_txn_close(ix, window, cx);
+                        })
+                        .ok();
+                    }),
+            );
+            dialog.title("Still running").w(px(460.)).child(
+                v_flex()
+                    .gap_4()
+                    .pb_2()
+                    .child(div().text_sm().child(message.clone()))
+                    .child(buttons),
+            )
+        });
+    }
+
+    /// Close a running tab and let its run finish into the connection's log,
+    /// which the bottom panel then shows: the run has no table left to report
+    /// to, and the tab that takes over would otherwise show its own.
+    fn close_keeping_run(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get_mut(ix) {
+            tab.keep_running_on_close = true;
+        }
+        self.bottom_view = BottomView::Log;
+        if !self.config.results_panel_visible {
+            self.config.results_panel_visible = true;
+            self.schedule_save(cx);
+        }
+        self.after_txn_close(ix, window, cx);
     }
 
     /// Warn before closing a tab whose session has an open transaction —

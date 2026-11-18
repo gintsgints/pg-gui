@@ -1,11 +1,115 @@
-//! Commands on the shown output: switching result sets, paging, selecting
-//! and copying cells/rows, and exporting to CSV or INSERTs.
+//! Commands on the shown output: the connection's message log, switching
+//! result sets, paging, selecting and copying cells/rows, and exporting to
+//! CSV or INSERTs.
 
-use gpui::{AppContext as _, ClipboardItem, Context, Window};
+use std::collections::{HashMap, VecDeque};
+
+use gpui::{AppContext as _, ClipboardItem, Context, SharedString, Window};
 use gpui_component::table::{TableDelegate as _, TableSelection};
 
-use crate::app::PgGuiApp;
+use crate::app::{LogLine, PgGuiApp};
 use crate::{ClearRowSelection, CopyCell, ExportCsv, ExportInserts, SelectAllRows, db, export};
+
+/// Most lines a connection's log keeps; the oldest go as new ones arrive.
+/// The log outlives tabs and collects every run, so without a cap a long
+/// session would grow it — and the Log view, which joins it per frame —
+/// without bound.
+pub(in crate::app) const LOG_CAP: usize = 10_000;
+
+/// Which part of the connection's log the Log view shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::app) enum LogScope {
+    /// Every tab's lines, including those of tabs closed since.
+    AllTabs,
+    /// Only the lines written for the active tab.
+    ActiveTab,
+}
+
+impl LogScope {
+    /// The other scope; the Log view's scope button flips between the two.
+    pub(in crate::app) fn toggled(self) -> Self {
+        match self {
+            Self::AllTabs => Self::ActiveTab,
+            Self::ActiveTab => Self::AllTabs,
+        }
+    }
+}
+
+/// Append `line` to `log`, dropping the oldest line once it holds
+/// [`LOG_CAP`].
+fn push_capped(log: &mut VecDeque<LogLine>, line: LogLine) {
+    if log.len() >= LOG_CAP {
+        log.pop_front();
+    }
+    log.push_back(line);
+}
+
+/// Re-tag the lines of tabs that came back from a park under a fresh id.
+/// Lines of a tab missing from `ids` keep theirs; they then show only under
+/// "All tabs".
+pub(in crate::app) fn retag_log(log: &mut VecDeque<LogLine>, ids: &HashMap<u64, u64>) {
+    for line in log {
+        if let Some(&id) = ids.get(&line.tab) {
+            line.tab = id;
+        }
+    }
+}
+
+impl PgGuiApp {
+    /// Append a line to the connection's log on behalf of tab `tab_id`, which
+    /// may already be closed. Follows the bottom when the view is there and
+    /// the line is one it shows, so a long script's log stays live without
+    /// yanking a user who scrolled up back down.
+    pub(in crate::app) fn push_log(&mut self, tab_id: u64, text: impl Into<SharedString>) {
+        let follow = self.log_shows(tab_id) && self.log_at_bottom();
+        push_capped(
+            &mut self.conn_log,
+            LogLine {
+                tab: tab_id,
+                text: text.into(),
+            },
+        );
+        if follow {
+            self.log_scroll.scroll_to_bottom();
+        }
+    }
+
+    /// Open a run's block in the log with a line naming the tab and what it
+    /// runs — the log interleaves every tab's runs, so without it the
+    /// statement lines below could not be told apart.
+    pub(in crate::app) fn log_run_header(&mut self, ix: usize, scope: &str) {
+        let line = format!("── {} · {scope}", self.tab_label(ix));
+        self.push_log(self.tabs[ix].id, line);
+    }
+
+    /// Whether the Log view shows lines written for `tab_id`.
+    fn log_shows(&self, tab_id: u64) -> bool {
+        self.log_scope == LogScope::AllTabs
+            || self
+                .tabs
+                .get(self.active_tab)
+                .is_some_and(|tab| tab.id == tab_id)
+    }
+
+    /// The lines the Log view shows: every tab's, or the active tab's only.
+    pub(in crate::app) fn shown_log(&self) -> Vec<SharedString> {
+        self.conn_log
+            .iter()
+            .filter(|line| self.log_shows(line.tab))
+            .map(|line| line.text.clone())
+            .collect()
+    }
+
+    /// Clear what the Log view shows: the whole log, or under "This tab"
+    /// only the active tab's lines, leaving the other tabs' alone.
+    pub(in crate::app) fn clear_shown_log(&mut self) {
+        if self.log_scope == LogScope::AllTabs {
+            self.conn_log.clear();
+        } else if let Some(id) = self.tabs.get(self.active_tab).map(|tab| tab.id) {
+            self.conn_log.retain(|line| line.tab != id);
+        }
+    }
+}
 
 /// Which export the Connection ▸ Export menu items requested; maps onto
 /// `db::export_csv` / `db::export_inserts`.
@@ -222,5 +326,42 @@ impl PgGuiApp {
             }
         });
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, VecDeque};
+
+    use super::{LOG_CAP, push_capped, retag_log};
+    use crate::app::LogLine;
+
+    fn line(tab: u64, text: &str) -> LogLine {
+        LogLine {
+            tab,
+            text: text.to_string().into(),
+        }
+    }
+
+    #[test]
+    fn log_drops_oldest_line_at_cap() {
+        let mut log = VecDeque::new();
+        for n in 0..=LOG_CAP {
+            push_capped(&mut log, line(0, &n.to_string()));
+        }
+        assert_eq!(log.len(), LOG_CAP);
+        assert_eq!(log.front().map(|l| l.text.as_ref()), Some("1"));
+        assert_eq!(
+            log.back().map(|l| l.text.to_string()),
+            Some(LOG_CAP.to_string())
+        );
+    }
+
+    #[test]
+    fn retag_moves_restored_tabs_lines_only() {
+        let mut log = VecDeque::from([line(1, "a"), line(2, "b"), line(3, "c")]);
+        retag_log(&mut log, &HashMap::from([(1, 10), (3, 30)]));
+        let tabs: Vec<u64> = log.iter().map(|l| l.tab).collect();
+        assert_eq!(tabs, [10, 2, 30]);
     }
 }

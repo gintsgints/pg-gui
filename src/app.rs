@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -43,7 +43,8 @@ mod ui;
 mod view;
 
 use connection::ConnectionItem;
-use tab::{EditorTab, ParkedResults};
+use output::LogScope;
+use tab::{EditorTab, LogLine, ParkedResults};
 
 fn default_conn() -> String {
     let user = std::env::var("USER").unwrap_or_else(|_| "postgres".to_string());
@@ -378,9 +379,15 @@ pub struct PgGuiApp {
     results: Entity<TableState<ResultsDelegate>>,
     /// Which view the bottom panel shows (Data table vs. message log).
     bottom_view: BottomView,
-    /// Per-statement messages from the last executed query/script, shown in
-    /// the Log view.
-    log: Vec<SharedString>,
+    /// The active connection's message log: every tab's run headers,
+    /// per-statement lines and notices, shown in the Log view. It belongs to
+    /// the connection rather than to a tab, so closing a tab mid-run loses
+    /// nothing; switching connection parks it in `parked_results`. Capped at
+    /// [`output::LOG_CAP`] lines.
+    conn_log: VecDeque<LogLine>,
+    /// Which tabs' lines the Log view shows. Runtime-only, like the log
+    /// itself.
+    log_scope: LogScope,
     /// Scroll state of the Log view, so a running script's new lines can
     /// follow the bottom (see [`PgGuiApp::log_at_bottom`]).
     log_scroll: ScrollHandle,
@@ -659,7 +666,8 @@ impl PgGuiApp {
             debug: None,
             results,
             bottom_view: BottomView::Data,
-            log: Vec::new(),
+            conn_log: VecDeque::new(),
+            log_scope: LogScope::AllTabs,
             log_scroll: ScrollHandle::new(),
             log_focus: cx.focus_handle(),
             log_selection,

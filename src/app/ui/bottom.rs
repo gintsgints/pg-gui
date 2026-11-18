@@ -14,7 +14,7 @@ use gpui_component::{
     v_flex,
 };
 
-use crate::app::{BottomView, PgGuiApp};
+use crate::app::{BottomView, LogScope, PgGuiApp};
 use crate::plan;
 
 impl PgGuiApp {
@@ -176,10 +176,13 @@ impl PgGuiApp {
         self.log_scroll.max_offset().y + self.log_scroll.offset().y <= px(2.)
     }
 
-    /// The message log (one line per statement from the last query/script)
-    /// over a Data switch button at the bottom.
+    /// The connection's message log (a header per run, then one line per
+    /// statement), or just the active tab's part of it, over the Clear,
+    /// scope and view switch buttons at the bottom.
     pub(in crate::app) fn render_log(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let body = if self.log.is_empty() {
+        let shown = self.shown_log();
+        let empty = shown.is_empty();
+        let body = if empty {
             v_flex().child(
                 div()
                     .text_color(cx.theme().muted_foreground)
@@ -193,8 +196,19 @@ impl PgGuiApp {
             v_flex().w_full().child(SelectableText::with_handle(
                 "log-text",
                 self.log_selection.clone(),
-                SharedString::from(self.log.join("\n")),
+                SharedString::from(shown.join("\n")),
             ))
+        };
+        let (scope_label, scope_tooltip) = if self.log_scope == LogScope::AllTabs {
+            (
+                "All tabs",
+                "Showing every tab's messages — click for this tab's only",
+            )
+        } else {
+            (
+                "This tab",
+                "Showing this tab's messages — click for every tab's",
+            )
         };
         v_flex()
             .size_full()
@@ -225,15 +239,21 @@ impl PgGuiApp {
                             .small()
                             .label("🗑")
                             .tooltip("Clear log")
-                            .disabled(self.log.is_empty())
+                            .disabled(empty)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                // The view is a mirror of the tab's own log;
-                                // clearing only the mirror would bring every
-                                // line back on the next run.
-                                if let Some(tab) = this.tabs.get_mut(this.active_tab) {
-                                    tab.result.log.clear();
-                                }
-                                this.log.clear();
+                                this.clear_shown_log();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("log-scope")
+                            .outline()
+                            .small()
+                            .label(scope_label)
+                            .tooltip(scope_tooltip)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.log_scope = this.log_scope.toggled();
+                                this.log_scroll.scroll_to_bottom();
                                 cx.notify();
                             })),
                     )
