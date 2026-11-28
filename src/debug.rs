@@ -876,6 +876,8 @@ fn cancel_tagged(config: &Config, tags: &[String]) {
 /// armed: a routine in another language (an SQL one is inlined by the planner
 /// and never enters the plugin at all), and a server whose backends never load
 /// `plugin_debugger`, where the `pldbg_*` calls all succeed but nothing stops.
+/// Also a database without the `pldbgapi` extension, which would otherwise
+/// fail on the first `pldbg_*` call with a bare "function does not exist".
 fn preflight(config: &Config, oid: i32, fq_name: &str) -> Result<()> {
     let mut client = config
         .connect(NoTls)
@@ -893,6 +895,27 @@ fn preflight(config: &Config, oid: i32, fq_name: &str) -> Result<()> {
         return Err(anyhow!(
             "{fq_name} is a LANGUAGE {lang} routine; pldebugger can only step PL/pgSQL, \
              so it would run to completion without ever stopping"
+        ));
+    }
+
+    // Extensions are per database, so a database created after the server
+    // was set up (or one never seeded) lacks the API even when the server has
+    // the library.
+    let installed: bool = client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pldbgapi')",
+            &[],
+        )
+        .with_context(|| "checking for the pldbgapi extension")?
+        .get(0);
+    if !installed {
+        let database: String = client
+            .query_one("SELECT current_database()", &[])
+            .map_or_else(|_| "this database".to_string(), |row| row.get(0));
+        return Err(anyhow!(
+            "the pldbgapi extension is not installed in {database}. Extensions are per \
+             database: run CREATE EXTENSION pldbgapi; on this connection (it needs \
+             CREATE privilege on the database), then start debugging again"
         ));
     }
 

@@ -18,6 +18,10 @@
 --
 -- A few rows only: the point is the schema, not the data.
 
+-- Extensions are per database; without this the debugger cannot step
+-- place_order here (pldbg_create_listener() does not exist).
+CREATE EXTENSION IF NOT EXISTS pldbgapi;
+
 CREATE SCHEMA app;
 
 ALTER ROLE pgui IN DATABASE pgui_compare SET search_path TO app, public;
