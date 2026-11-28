@@ -53,6 +53,12 @@ The object types, in run order:
    examples/     loose scratch queries, not run at init
 ```
 
+`examples/compare/` builds a second database for trying Compare Schemas:
+`01_create_database.sql` creates `pgui_compare` (run it on `pgui_test` with
+autocommit on), and `02_seed_pgui_compare.sql`, run on a connection to that
+database, fills it with an `app` schema that has drifted from `pgui_test`'s —
+its header lists every difference.
+
 Only the folders that hold a file need to exist; the script skips the rest.
 
 The schema folder names the schema the object lives in; the file's own name

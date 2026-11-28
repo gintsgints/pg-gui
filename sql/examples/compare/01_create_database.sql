@@ -1,0 +1,12 @@
+-- Step 1 of the Compare Schemas sample: (re)creates pgui_compare, a second
+-- database whose `app` schema has drifted from pgui_test's.
+--
+-- Run this on the pgui_test connection with autocommit on: CREATE DATABASE
+-- cannot run inside a transaction block, and a database cannot be dropped
+-- from a connection to itself. It only creates the empty database — SQL
+-- cannot switch databases mid-script, so anything more here would land in
+-- pgui_test. Then add a connection to
+--   postgres://pgui:pgui@localhost:5433/pgui_compare
+-- and run 02_seed_pgui_compare.sql on it; that creates the `app` schema.
+-- DROP DATABASE IF EXISTS pgui_compare WITH (FORCE);
+CREATE DATABASE pgui_compare;
