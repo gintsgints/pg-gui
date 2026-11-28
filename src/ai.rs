@@ -1,4 +1,4 @@
-/// SQL completion via the Anthropic Messages API.
+/// SQL completion and error fixes via the Anthropic Messages API.
 ///
 /// The API key comes from the config's `ai_api_key`, falling back to
 /// `ANTHROPIC_API_KEY`; the model from the config's `ai_model`, falling
@@ -24,6 +24,16 @@ The user provides the SQL text before and after the cursor. \
 Respond with ONLY the text to insert at the cursor position so the statement becomes valid, \
 useful PostgreSQL. Do not repeat text that is already before the cursor. \
 No markdown fences, no commentary, no explanation — output raw SQL text only.";
+
+const FIX_SYSTEM_PROMPT: &str = "You fix PostgreSQL statements in a SQL editor. \
+The user provides one statement and the errors reported for it, each with its line and column \
+within the statement. Respond with ONLY the corrected statement, complete, to replace the original. \
+Change only what the errors require and keep the rest — formatting, casing, comments — as written. \
+No markdown fences, no commentary, no explanation — output raw SQL text only.";
+
+/// Output cap for a fix. A fix returns the whole statement, which may be a
+/// routine body far longer than any completion.
+const FIX_MAX_TOKENS: u32 = 8192;
 
 /// The key to use for completions: the one configured in the app config,
 /// or `ANTHROPIC_API_KEY` from the environment when the config is empty.
@@ -63,17 +73,151 @@ pub fn complete(
         "<sql_before_cursor>{before}</sql_before_cursor>\n<sql_after_cursor>{after}</sql_after_cursor>\n\
          Provide the completion to insert at the cursor."
     );
-
-    let prompt_addition = prompt_addition.trim();
-    let system = if prompt_addition.is_empty() {
-        SYSTEM_PROMPT.to_string()
+    let text = ask(
+        api_key,
+        model,
+        &system_prompt(SYSTEM_PROMPT, prompt_addition),
+        &user_message,
+        512,
+    )?;
+    if text.is_empty() {
+        Err("empty completion".to_string())
     } else {
-        format!("{SYSTEM_PROMPT}\n\n{prompt_addition}")
-    };
+        Ok(text)
+    }
+}
 
+/// Ask for `statement` corrected so that `problems` (one line each, as
+/// [`problem`] writes them) go away. The answer is the whole statement, to
+/// replace the original.
+pub fn fix(
+    api_key: &str,
+    model: &str,
+    prompt_addition: &str,
+    statement: &str,
+    problems: &[String],
+) -> Result<String, String> {
+    let problems = problems.join("\n");
+    let user_message = format!(
+        "<statement>{statement}</statement>\n<errors>\n{problems}\n</errors>\n\
+         Provide the corrected statement."
+    );
+    let text = ask(
+        api_key,
+        model,
+        &system_prompt(FIX_SYSTEM_PROMPT, prompt_addition),
+        &user_message,
+        FIX_MAX_TOKENS,
+    )?;
+    let text = strip_fences(&text);
+    if text.is_empty() {
+        Err("the model returned no fix".to_string())
+    } else {
+        Ok(text.to_string())
+    }
+}
+
+/// One error line for [`fix`]: `message` placed at `offset` (a byte offset
+/// into `statement`) as a 1-based line and column within the statement.
+pub fn problem(statement: &str, offset: usize, message: &str) -> String {
+    let mut offset = offset.min(statement.len());
+    while !statement.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    let before = &statement[..offset];
+    let line = before.matches('\n').count() + 1;
+    let column = before
+        .rsplit('\n')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .count()
+        + 1;
+    format!("line {line}, column {column}: {message}")
+}
+
+/// One line of [`line_diff`]'s answer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DiffLine {
+    Same(String),
+    Removed(String),
+    Added(String),
+}
+
+/// The lines of `old` and `new` as a diff: a longest common subsequence of
+/// lines kept, removals before additions where they differ. A statement is
+/// a few dozen lines at most, so the quadratic table is no concern.
+pub fn line_diff(old: &str, new: &str) -> Vec<DiffLine> {
+    let (old, new): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    // common[i][j]: length of the LCS of old[i..] and new[j..].
+    let mut common = vec![vec![0usize; new.len() + 1]; old.len() + 1];
+    for i in (0..old.len()).rev() {
+        for j in (0..new.len()).rev() {
+            common[i][j] = if old[i] == new[j] {
+                common[i + 1][j + 1] + 1
+            } else {
+                common[i + 1][j].max(common[i][j + 1])
+            };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    let mut diff = Vec::new();
+    while i < old.len() || j < new.len() {
+        if i < old.len() && j < new.len() && old[i] == new[j] {
+            diff.push(DiffLine::Same(old[i].to_string()));
+            i += 1;
+            j += 1;
+        } else if j == new.len() || (i < old.len() && common[i + 1][j] >= common[i][j + 1]) {
+            diff.push(DiffLine::Removed(old[i].to_string()));
+            i += 1;
+        } else {
+            diff.push(DiffLine::Added(new[j].to_string()));
+            j += 1;
+        }
+    }
+    diff
+}
+
+/// `base` with the config's `ai_prompt` appended when one is set.
+fn system_prompt(base: &str, prompt_addition: &str) -> String {
+    let prompt_addition = prompt_addition.trim();
+    if prompt_addition.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}\n\n{prompt_addition}")
+    }
+}
+
+/// `text` without a surrounding markdown code fence. The prompt asks for raw
+/// SQL, but a fix replaces the statement, so a stray fence would land in the
+/// buffer.
+fn strip_fences(text: &str) -> &str {
+    let trimmed = text.trim();
+    let Some(inner) = trimmed
+        .strip_prefix("```")
+        .and_then(|rest| rest.strip_suffix("```"))
+    else {
+        return trimmed;
+    };
+    // The opening fence may carry a language tag (```sql).
+    inner
+        .split_once('\n')
+        .map_or(inner, |(_, body)| body)
+        .trim()
+}
+
+/// Send one Messages request (retrying rate limits and overload) and return
+/// the text of its answer, empty when the model wrote none.
+fn ask(
+    api_key: &str,
+    model: &str,
+    system: &str,
+    user_message: &str,
+    max_tokens: u32,
+) -> Result<String, String> {
     let body = serde_json::json!({
         "model": model,
-        "max_tokens": 512,
+        "max_tokens": max_tokens,
         "system": system,
         "output_config": { "effort": "low" },
         "messages": [
@@ -121,11 +265,10 @@ pub fn complete(
         })
         .unwrap_or_default();
 
-    if text.is_empty() {
-        Err("empty completion".to_string())
-    } else {
-        Ok(text)
+    if text.is_empty() && json["stop_reason"].as_str() == Some("max_tokens") {
+        return Err("the answer hit the token limit before any text".to_string());
     }
+    Ok(text)
 }
 
 /// One request's answer: the parsed body of a success, or what a failure
@@ -217,7 +360,46 @@ fn retry_delay(status: u16, retry_after: Option<&str>, attempt: u32) -> Retry {
 mod tests {
     use std::time::Duration;
 
-    use super::{MAX_RETRIES, Retry, retry_delay};
+    use super::{DiffLine, MAX_RETRIES, Retry, line_diff, problem, retry_delay, strip_fences};
+
+    #[test]
+    fn a_fix_diffs_by_line() {
+        use DiffLine::{Added, Removed, Same};
+        let s = |text: &str| text.to_string();
+        assert_eq!(
+            line_diff(
+                "select id, name\n  frm orders\n where id = 1;",
+                "select id, name\n  from orders\n where id = 1;"
+            ),
+            vec![
+                Same(s("select id, name")),
+                Removed(s("  frm orders")),
+                Added(s("  from orders")),
+                Same(s(" where id = 1;")),
+            ]
+        );
+        assert_eq!(line_diff("a", "a\nb"), vec![Same(s("a")), Added(s("b"))]);
+        assert_eq!(line_diff("a\nb", "b"), vec![Removed(s("a")), Same(s("b"))]);
+    }
+
+    #[test]
+    fn problems_are_placed_by_line_and_column_within_the_statement() {
+        let statement = "select *\n  frm orders;";
+        assert_eq!(
+            problem(statement, 11, "syntax error at or near \"frm\""),
+            "line 2, column 3: syntax error at or near \"frm\""
+        );
+        assert_eq!(problem(statement, 0, "x"), "line 1, column 1: x");
+        // Past the end clamps to the end.
+        assert_eq!(problem("select", 99, "x"), "line 1, column 7: x");
+    }
+
+    #[test]
+    fn a_fenced_fix_loses_its_fence() {
+        assert_eq!(strip_fences("```sql\nselect 1;\n```"), "select 1;");
+        assert_eq!(strip_fences("```\nselect 1;\n```\n"), "select 1;");
+        assert_eq!(strip_fences("  select 1;\n"), "select 1;");
+    }
 
     #[test]
     fn rate_limits_wait_as_long_as_the_server_asks() {

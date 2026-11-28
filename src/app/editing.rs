@@ -1,22 +1,37 @@
 //! Editor commands: the cmd-p palette, snippets and their tab stops, format, comment toggling,
-//! problem navigation and AI completion.
+//! problem navigation, and AI completion and fix suggestions.
+
+use std::rc::Rc;
 
 use gpui::{
-    AppContext as _, Context, EntityInputHandler as _, Focusable as _, ParentElement as _,
-    Styled as _, Window, div, px,
+    App, AppContext as _, Context, EntityInputHandler as _, Focusable as _,
+    InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
+    Window, div, px,
 };
 use gpui_base::input::DiagnosticSeverity;
 use gpui_component::{
-    WindowExt as _,
+    ActiveTheme as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
     input::{Escape as InputEscape, IndentInline, RopeExt as _},
     list::{List, ListEvent, ListState},
+    v_flex,
 };
 
 use crate::app::{PgGuiApp, diagnostic_target, toggle_line_comments};
 use crate::{
     AiComplete, FormatScript, NextDiagnostic, OpenCommands, OpenPalette, OpenSnippets,
-    PrevDiagnostic, ToggleComment, ToggleFormatOnSave, ai, palette, snippets,
+    PrevDiagnostic, ToggleComment, ToggleFormatOnSave, ai, palette, snippets, statement,
 };
+
+/// A statement AI Complete is about to fix: its text, the error lines sent
+/// with it, and where it sat in the script it was taken from.
+struct StatementFix {
+    statement: String,
+    script: String,
+    range: std::ops::Range<usize>,
+    problems: Vec<String>,
+}
 
 impl PgGuiApp {
     /// cmd-p: the palette in its files mode.
@@ -223,6 +238,11 @@ impl PgGuiApp {
         let model = ai::model(&self.config.ai_model);
         let prompt_addition = self.config.ai_prompt.clone();
 
+        if let Some(fix) = self.statement_problems(cx) {
+            self.ai_fix(key, model, prompt_addition, fix, window, cx);
+            return;
+        }
+
         let (before, after) = {
             let state = self.editor().read(cx);
             let text = state.value().to_string();
@@ -259,6 +279,234 @@ impl PgGuiApp {
             .ok();
         })
         .detach();
+    }
+
+    /// The statement under the cursor with the language server's errors in
+    /// it, when it has any: the case where AI Complete fixes the statement
+    /// instead of continuing it.
+    fn statement_problems(&self, cx: &Context<Self>) -> Option<StatementFix> {
+        let state = self.editor().read(cx);
+        let script = state.value().to_string();
+        let range = statement::at(&script, state.cursor())?;
+        let statement = &script[range.clone()];
+        let problems: Vec<String> = state
+            .diagnostics()?
+            .iter()
+            .filter(|entry| entry.severity == DiagnosticSeverity::Error)
+            .filter(|entry| entry.range.start >= range.start && entry.range.start <= range.end)
+            .map(|entry| {
+                let message = entry.message.lines().next().unwrap_or_default();
+                ai::problem(statement, entry.range.start - range.start, message)
+            })
+            .collect();
+        if problems.is_empty() {
+            return None;
+        }
+        Some(StatementFix {
+            statement: statement.to_string(),
+            script,
+            range,
+            problems,
+        })
+    }
+
+    /// Ask the model to correct `fix.statement` and put the answer in its
+    /// place, as one edit cmd-z takes back. An answer that arrives after the
+    /// buffer changed is dropped rather than spliced into text it was not
+    /// written for.
+    fn ai_fix(
+        &mut self,
+        key: String,
+        model: String,
+        prompt_addition: String,
+        fix: StatementFix,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ai_running = true;
+        let count = fix.problems.len();
+        self.set_status(format!("AI fixing {count} error(s) in the statement…"), cx);
+
+        let StatementFix {
+            statement,
+            script,
+            range,
+            problems,
+        } = fix;
+        cx.spawn_in(window, async move |this, cx| {
+            // The request borrows the statement and its errors; they come
+            // back with the answer for the suggestion dialog.
+            let (statement, problems, result) = cx
+                .background_spawn(async move {
+                    let result = ai::fix(&key, &model, &prompt_addition, &statement, &problems);
+                    (statement, problems, result)
+                })
+                .await;
+
+            this.update_in(cx, |this, window, cx| {
+                this.ai_running = false;
+                let fixed = match result {
+                    Ok(fixed) => fixed,
+                    Err(err) => {
+                        this.set_status(format!("AI error: {err}"), cx);
+                        return;
+                    }
+                };
+                if this.editor().read(cx).value() != script {
+                    this.set_status(
+                        "AI fix dropped — the script changed while it was running",
+                        cx,
+                    );
+                    return;
+                }
+                if fixed == statement {
+                    this.set_status("AI suggested no change to the statement", cx);
+                    return;
+                }
+                this.set_status("AI suggested a fix — Apply or Dismiss", cx);
+                Self::show_fix_suggestion(
+                    StatementFix {
+                        statement,
+                        script,
+                        range,
+                        problems,
+                    },
+                    fixed,
+                    window,
+                    cx,
+                );
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Offer `fixed` in place of `fix.statement`: a dialog listing the
+    /// errors over a line diff of the change. Apply (or Enter) replaces the
+    /// statement as one edit cmd-z takes back; Dismiss (or Escape) leaves the
+    /// buffer alone. Apply re-checks the buffer, since it is the user's
+    /// until they press it.
+    fn show_fix_suggestion(
+        fix: StatementFix,
+        fixed: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let diff = ai::line_diff(&fix.statement, &fixed);
+        let count = fix.problems.len();
+        let app = cx.weak_entity();
+        let apply = move |fix: &StatementFix, fixed: &str, window: &mut Window, cx: &mut App| {
+            app.update(cx, |this, cx| this.apply_fix(fix, fixed, window, cx))
+                .ok();
+        };
+        let (fix, fixed) = (Rc::new(fix), Rc::<str>::from(fixed));
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let mut problems = v_flex().gap_0p5();
+            for problem in &fix.problems {
+                problems = problems.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().danger)
+                        .child(problem.clone()),
+                );
+            }
+            let mut lines = v_flex()
+                .p_2()
+                .rounded_md()
+                .bg(cx.theme().muted)
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_xs();
+            for line in &diff {
+                let (marker, text, color) = match line {
+                    ai::DiffLine::Same(text) => (" ", text, cx.theme().foreground),
+                    ai::DiffLine::Removed(text) => ("-", text, cx.theme().danger),
+                    ai::DiffLine::Added(text) => ("+", text, cx.theme().success),
+                };
+                lines = lines.child(
+                    div()
+                        .text_color(color)
+                        .whitespace_nowrap()
+                        .child(format!("{marker} {text}")),
+                );
+            }
+            dialog
+                .title(format!("AI fix — {count} error(s)"))
+                // Enter applies, Escape dismisses (the dialog's own binding).
+                .on_ok({
+                    let (fix, fixed, apply) = (fix.clone(), fixed.clone(), apply.clone());
+                    move |_, window, cx| {
+                        apply(&fix, &fixed, window, cx);
+                        true
+                    }
+                })
+                .w(px(640.))
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .pb_2()
+                        .child(problems)
+                        .child(
+                            div()
+                                .id("ai-fix-diff")
+                                .max_h(px(360.))
+                                .overflow_y_scroll()
+                                .overflow_x_scroll()
+                                .child(lines),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .justify_end()
+                                .child(Button::new("dismiss").label("Dismiss").on_click(
+                                    |_, window, cx| {
+                                        window.close_dialog(cx);
+                                    },
+                                ))
+                                .child(Button::new("apply").primary().label("Apply").on_click({
+                                    let (fix, fixed, apply) =
+                                        (fix.clone(), fixed.clone(), apply.clone());
+                                    move |_, window, cx| {
+                                        window.close_dialog(cx);
+                                        apply(&fix, &fixed, window, cx);
+                                    }
+                                })),
+                        ),
+                )
+        });
+    }
+
+    /// Put an accepted fix in place of the statement it was made for, unless
+    /// the buffer moved on while the suggestion was on screen.
+    fn apply_fix(
+        &mut self,
+        fix: &StatementFix,
+        fixed: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let applied = self.editor().update(cx, |state, cx| {
+            if state.value() != fix.script {
+                return false;
+            }
+            let utf16 = |end: usize| fix.script[..end].encode_utf16().count();
+            let target = utf16(fix.range.start)..utf16(fix.range.end);
+            state.replace_text_in_range(Some(target), fixed, window, cx);
+            let position = state
+                .text()
+                .offset_to_position(fix.range.start + fixed.len());
+            state.set_cursor_position(position, window, cx);
+            state.focus(window, cx);
+            true
+        });
+        let status = if applied {
+            "AI fix applied — cmd-z to undo"
+        } else {
+            "AI fix not applied — the script changed since it was suggested"
+        };
+        self.set_status(status, cx);
     }
 
     /// Format the script through the language server without saving
