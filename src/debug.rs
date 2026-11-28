@@ -299,6 +299,7 @@ fn controller(launch: Launch) -> Result<()> {
     // trapping can find and cancel the controller's `pldbg_wait_for_target`.
     let mut control_config = config.clone();
     control_config.application_name(&control_tag);
+    reach_pldbgapi(&mut control_config)?;
     let mut session = DebugSession::connect(&control_config)
         .with_context(|| format!("connecting to {}", describe_addr(&config)))?;
     status(&format!("Resolving {signature}…"));
@@ -663,6 +664,53 @@ fn finish(event_tx: &async_mpsc::UnboundedSender<DebugEvent>) {
     let _ = event_tx.unbounded_send(DebugEvent::Terminated);
 }
 
+/// pgdap calls the `pldbg_*` functions unqualified, so a connection whose
+/// `search_path` leaves out the extension's schema (e.g. a connection string
+/// with `options=-c search_path=app`, which replaces the role's `app, public`)
+/// fails with "function `pldbg_create_listener()` does not exist" although the
+/// extension is installed. Append that schema to the control connection's
+/// path, keeping the rest of it. Only the controller needs it: the target runs
+/// the routine under the user's own path. A missing extension is left to
+/// pgdap, whose connect reports it by name.
+fn reach_pldbgapi(config: &mut Config) -> Result<()> {
+    let mut client = config
+        .connect(NoTls)
+        .with_context(|| format!("connecting to {}", describe_addr(config)))?;
+    let row = client
+        .query_opt(
+            "SELECT concat_ws(', ', nullif(current_setting('search_path'), ''), \
+                              quote_ident(n.nspname)) \
+             FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace \
+             WHERE e.extname = 'pldbgapi' AND n.nspname <> ALL (current_schemas(false))",
+            &[],
+        )
+        .with_context(|| "locating the pldbgapi extension's schema")?;
+    if let Some(row) = row {
+        let path: String = row.get(0);
+        let options = match config.get_options() {
+            Some(existing) if !existing.trim().is_empty() => {
+                format!("{existing} -c search_path={}", escape_option(&path))
+            }
+            _ => format!("-c search_path={}", escape_option(&path)),
+        };
+        config.options(&options);
+    }
+    Ok(())
+}
+
+/// Escape a value for the startup packet's `options`, which the server splits
+/// on whitespace and in which a backslash takes the next character literally.
+fn escape_option(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch == '\\' || ch.is_whitespace() {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
 /// A `host:port` (or socket) summary of where a config will connect, so a
 /// wrong host/port behind a "connection refused" is visible in the panel.
 fn describe_addr(config: &Config) -> String {
@@ -876,8 +924,6 @@ fn cancel_tagged(config: &Config, tags: &[String]) {
 /// armed: a routine in another language (an SQL one is inlined by the planner
 /// and never enters the plugin at all), and a server whose backends never load
 /// `plugin_debugger`, where the `pldbg_*` calls all succeed but nothing stops.
-/// Also a database without the `pldbgapi` extension, which would otherwise
-/// fail on the first `pldbg_*` call with a bare "function does not exist".
 fn preflight(config: &Config, oid: i32, fq_name: &str) -> Result<()> {
     let mut client = config
         .connect(NoTls)
@@ -895,27 +941,6 @@ fn preflight(config: &Config, oid: i32, fq_name: &str) -> Result<()> {
         return Err(anyhow!(
             "{fq_name} is a LANGUAGE {lang} routine; pldebugger can only step PL/pgSQL, \
              so it would run to completion without ever stopping"
-        ));
-    }
-
-    // Extensions are per database, so a database created after the server
-    // was set up (or one never seeded) lacks the API even when the server has
-    // the library.
-    let installed: bool = client
-        .query_one(
-            "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pldbgapi')",
-            &[],
-        )
-        .with_context(|| "checking for the pldbgapi extension")?
-        .get(0);
-    if !installed {
-        let database: String = client
-            .query_one("SELECT current_database()", &[])
-            .map_or_else(|_| "this database".to_string(), |row| row.get(0));
-        return Err(anyhow!(
-            "the pldbgapi extension is not installed in {database}. Extensions are per \
-             database: run CREATE EXTENSION pldbgapi; on this connection (it needs \
-             CREATE privilege on the database), then start debugging again"
         ));
     }
 
@@ -995,7 +1020,7 @@ fn render_messages(messages: &[SimpleQueryMessage]) -> String {
 mod tests {
     use postgres::Config;
 
-    use super::{body_line_of, describe_addr, editor_line_of};
+    use super::{body_line_of, describe_addr, editor_line_of, escape_option};
 
     fn addr(conn: &str) -> String {
         describe_addr(&conn.parse::<Config>().expect("a valid connection string"))
@@ -1014,6 +1039,18 @@ mod tests {
     #[test]
     fn an_address_without_a_host_is_described_generically() {
         assert_eq!(addr("dbname=x"), "the database");
+    }
+
+    /// The appended path keeps its spaces and `"$user"` quoting intact through
+    /// the server's whitespace split of `options`.
+    #[test]
+    fn option_values_escape_whitespace_and_backslashes() {
+        assert_eq!(escape_option("app, public"), r"app,\ public");
+        assert_eq!(
+            escape_option(r#""$user", public, "a b\c""#),
+            r#""$user",\ public,\ "a\ b\\c""#
+        );
+        assert_eq!(escape_option("app"), "app");
     }
 
     /// `pldbg_get_source` returns the body starting right after the opening
