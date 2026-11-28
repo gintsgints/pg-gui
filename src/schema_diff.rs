@@ -6,6 +6,7 @@
 //! a shadow database — and everything after loading (`diff`, `script`) is pure
 //! and works on models alone.
 
+pub mod diff;
 pub mod model;
 
 pub use model::SchemaModel;

@@ -185,9 +185,10 @@ pub struct Trigger {
 pub struct View {
     /// `pg_get_viewdef`.
     pub definition: String,
-    /// Output column names in order: `CREATE OR REPLACE VIEW` is only
-    /// possible when the new list extends the old one (design §4).
-    pub columns: Vec<String>,
+    /// Output columns in order: `CREATE OR REPLACE VIEW` is only possible
+    /// when the new list extends the old one — same names, types and
+    /// collations, new columns at the end (design §4).
+    pub columns: Vec<Attribute>,
     pub comment: Option<String>,
 }
 
