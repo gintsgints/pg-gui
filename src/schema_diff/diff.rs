@@ -108,6 +108,7 @@ pub struct SchemaDiff {
 }
 
 impl SchemaDiff {
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.schemas.is_empty()
             && self.extensions.is_empty()

@@ -20,11 +20,11 @@ use gpui_component::{
 
 use crate::snippets::{Library, Snippet};
 use crate::{
-    AiComplete, CancelQuery, CloseTab, Commit, CopyConnection, DebugContinue, DebugStepInto,
-    DebugStepOver, DebugStop, EditConnection, ExplainAnalyze, ExplainPlan, ExportCsv,
-    ExportInserts, FormatScript, NewConnection, NewFile, NextDiagnostic, NextTab, OpenConfig,
-    OpenFile, OpenFolder, OpenGitHub, PrevDiagnostic, PrevTab, Quit, RefreshDbTree, Rollback,
-    RunQuery, RunScripts, SaveFile, SetTheme, ShowHelp, StartDebug, ToggleAutocommit,
+    AiComplete, CancelQuery, CloseTab, Commit, CompareSchemas, CopyConnection, DebugContinue,
+    DebugStepInto, DebugStepOver, DebugStop, EditConnection, ExplainAnalyze, ExplainPlan,
+    ExportCsv, ExportInserts, FormatScript, NewConnection, NewFile, NextDiagnostic, NextTab,
+    OpenConfig, OpenFile, OpenFolder, OpenGitHub, PrevDiagnostic, PrevTab, Quit, RefreshDbTree,
+    Rollback, RunQuery, RunScripts, SaveFile, SetTheme, ShowHelp, StartDebug, ToggleAutocommit,
     ToggleComment, ToggleDbPanel, ToggleFilesPanel, ToggleFormatOnSave, ToggleResultsPanel, ZoomIn,
     ZoomOut, ZoomReset, config, file_tree,
 };
@@ -112,6 +112,7 @@ fn commands() -> Vec<Rc<Command>> {
         Command::new("Connection: Copy Connection…", CopyConnection),
         Command::new("Connection: Run Query", RunQuery),
         Command::new("Connection: Run Selected Scripts", RunScripts),
+        Command::new("Connection: Compare Schemas…", CompareSchemas),
         Command::new("Connection: Explain Plan", ExplainPlan),
         Command::new("Connection: Explain Analyze", ExplainAnalyze),
         Command::new("Connection: Export as CSV…", ExportCsv),

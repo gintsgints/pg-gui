@@ -30,6 +30,7 @@ use gpui_component::menu::AppMenuBar;
 use crate::results::ResultsDelegate;
 use crate::{config, db, db_tree, debug, definitions, file_tree, lsp, snippets, statement};
 
+mod compare;
 mod connection;
 mod debugger;
 mod editing;
@@ -1597,6 +1598,7 @@ impl Render for PgGuiApp {
             .capture_action(cx.listener(Self::on_editor_escape))
             .on_action(cx.listener(Self::run_query))
             .on_action(cx.listener(Self::run_scripts))
+            .on_action(cx.listener(Self::compare_schemas))
             .on_action(cx.listener(Self::explain_plan))
             .on_action(cx.listener(Self::explain_analyze))
             .on_action(cx.listener(Self::toggle_autocommit))

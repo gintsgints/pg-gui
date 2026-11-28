@@ -117,6 +117,7 @@ pub struct Table {
 }
 
 impl Table {
+    #[cfg(test)]
     pub fn column(&self, name: &str) -> Option<&Column> {
         self.columns.iter().find(|column| column.name == name)
     }

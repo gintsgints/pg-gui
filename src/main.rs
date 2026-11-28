@@ -17,10 +17,6 @@ mod lsp;
 mod palette;
 mod plan;
 mod results;
-// Built up step by step (docs/schema-diff/DESIGN.md); nothing calls into it
-// until the compare dialog lands, so dead code is expected until then — drop
-// this attribute in that step.
-#[allow(dead_code)]
 mod schema_diff;
 mod snippets;
 mod statement;
@@ -40,6 +36,7 @@ actions!(
     [
         RunQuery,
         RunScripts,
+        CompareSchemas,
         ExplainPlan,
         ExplainAnalyze,
         ToggleAutocommit,

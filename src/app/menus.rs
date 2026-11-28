@@ -11,13 +11,14 @@ use gpui_component::{GlobalState, menu::AppMenuBar};
 
 use crate::app::{PgGuiApp, mask_credentials};
 use crate::{
-    AiComplete, CancelQuery, CloseTab, Commit, Connect, CopyConnection, DebugContinue,
-    DebugStepInto, DebugStepOver, DebugStop, EditConnection, ExplainAnalyze, ExplainPlan,
-    ExportCsv, ExportInserts, FormatScript, NewConnection, NewFile, NextDiagnostic, NextTab,
-    OpenCommands, OpenConfig, OpenFile, OpenFolder, OpenGitHub, OpenPalette, OpenRecentFolder,
-    OpenSnippets, PrevDiagnostic, PrevTab, Quit, RefreshDbTree, Rollback, RunQuery, RunScripts,
-    SaveFile, SetTheme, ShowHelp, StartDebug, ToggleAutocommit, ToggleComment, ToggleDbPanel,
-    ToggleFilesPanel, ToggleFormatOnSave, ToggleResultsPanel, ZoomIn, ZoomOut, ZoomReset, config,
+    AiComplete, CancelQuery, CloseTab, Commit, CompareSchemas, Connect, CopyConnection,
+    DebugContinue, DebugStepInto, DebugStepOver, DebugStop, EditConnection, ExplainAnalyze,
+    ExplainPlan, ExportCsv, ExportInserts, FormatScript, NewConnection, NewFile, NextDiagnostic,
+    NextTab, OpenCommands, OpenConfig, OpenFile, OpenFolder, OpenGitHub, OpenPalette,
+    OpenRecentFolder, OpenSnippets, PrevDiagnostic, PrevTab, Quit, RefreshDbTree, Rollback,
+    RunQuery, RunScripts, SaveFile, SetTheme, ShowHelp, StartDebug, ToggleAutocommit,
+    ToggleComment, ToggleDbPanel, ToggleFilesPanel, ToggleFormatOnSave, ToggleResultsPanel, ZoomIn,
+    ZoomOut, ZoomReset, config,
 };
 
 /// Menu label for a recent folder: the path with the home directory
@@ -96,6 +97,8 @@ fn connection_menu(recents: &[config::RecentConnection]) -> Menu {
             MenuItem::separator(),
             MenuItem::action("Run Query", RunQuery),
             MenuItem::action("Run Selected Scripts", RunScripts),
+            MenuItem::separator(),
+            MenuItem::action("Compare Schemas…", CompareSchemas),
             MenuItem::separator(),
             MenuItem::action("Explain Plan", ExplainPlan),
             MenuItem::action("Explain Analyze", ExplainAnalyze),

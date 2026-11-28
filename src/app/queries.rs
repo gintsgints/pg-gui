@@ -421,7 +421,7 @@ impl PgGuiApp {
 
     /// The name the current connection goes by in the UI — its saved name,
     /// or its URL with the password masked when it has none.
-    fn connection_label(&self) -> String {
+    pub(in crate::app) fn connection_label(&self) -> String {
         self.config
             .recent_connections
             .iter()
