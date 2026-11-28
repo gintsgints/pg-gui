@@ -1,15 +1,16 @@
-/// SQL completion and error fixes via the Anthropic Messages API.
+/// AI edits of SQL statements via the Anthropic Messages API: error fixes
+/// and changes the user describes, each returned for the user to confirm.
 ///
 /// The API key comes from the config's `ai_api_key`, falling back to
 /// `ANTHROPIC_API_KEY`; the model from the config's `ai_model`, falling
 /// back to `PG_GUI_AI_MODEL` (defaults to `claude-opus-4-8`). The config's
-/// `ai_prompt` is appended to the system prompt when set.
+/// `ai_prompt` is appended to the system prompts when set.
 use std::time::Duration;
 
 const API_URL: &str = "https://api.anthropic.com/v1/messages";
 
 /// Retries after the first attempt when the API is rate limiting or
-/// overloaded. Completion is interactive: someone is waiting at the cursor,
+/// overloaded. An edit is interactive: someone is waiting at the cursor,
 /// so a couple of short retries are worth it and a long queue is not.
 const MAX_RETRIES: u32 = 2;
 
@@ -19,29 +20,25 @@ const MAX_RETRIES: u32 = 2;
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(8);
 const DEFAULT_MODEL: &str = "claude-opus-4-8";
 
-const SYSTEM_PROMPT: &str = "You are a PostgreSQL autocomplete engine embedded in a SQL editor. \
-The user provides the SQL text before and after the cursor. \
-Respond with ONLY the text to insert at the cursor position so the statement becomes valid, \
-useful PostgreSQL. Do not repeat text that is already before the cursor. \
-No markdown fences, no commentary, no explanation — output raw SQL text only.";
-
-const FIX_SYSTEM_PROMPT: &str = "You fix PostgreSQL statements in a SQL editor. \
-The user provides one statement and the errors reported for it, each with its line and column \
-within the statement. Respond with ONLY the corrected statement, complete, to replace the original. \
+const FIX_SYSTEM_PROMPT: &str = "You fix PostgreSQL in a SQL editor. \
+The user provides SQL text (one statement, or the part of a script they selected) and the errors \
+reported for it, each with its line and column within that text. Respond with ONLY the corrected \
+text, complete, to replace the original. \
 Change only what the errors require and keep the rest — formatting, casing, comments — as written. \
 No markdown fences, no commentary, no explanation — output raw SQL text only.";
 
-const REVISE_SYSTEM_PROMPT: &str = "You edit PostgreSQL statements in a SQL editor. \
-The user provides one statement and a description of the change they want; an empty statement \
-means they want a new one written. Respond with ONLY the resulting SQL, complete, to replace the \
-original. Keep everything the request does not touch — formatting, casing, comments — as written. \
+const REVISE_SYSTEM_PROMPT: &str = "You edit PostgreSQL in a SQL editor. \
+The user provides SQL text (one statement, or the part of a script they selected) and a \
+description of the change they want; empty text means they want new SQL written. Respond with \
+ONLY the resulting SQL, complete, to replace the original text. \
+Keep everything the request does not touch — formatting, casing, comments — as written. \
 No markdown fences, no commentary, no explanation — output raw SQL text only.";
 
 /// Output cap for a fix or a requested change. Both return the whole
-/// statement, which may be a routine body far longer than any completion.
+/// statement, which may be a routine body thousands of tokens long.
 const FIX_MAX_TOKENS: u32 = 8192;
 
-/// The key to use for completions: the one configured in the app config,
+/// The key to use for AI requests: the one configured in the app config,
 /// or `ANTHROPIC_API_KEY` from the environment when the config is empty.
 /// The config wins so an app-specific key can override a globally set one.
 pub fn api_key(configured: &str) -> Option<String> {
@@ -54,7 +51,7 @@ pub fn api_key(configured: &str) -> Option<String> {
         .filter(|k| !k.is_empty())
 }
 
-/// The model to use for completions: the one configured in the app config,
+/// The model to use for AI requests: the one configured in the app config,
 /// or `PG_GUI_AI_MODEL` from the environment, or the built-in default.
 /// The config wins so an app-specific model can override a globally set one.
 pub fn model(configured: &str) -> String {
@@ -66,29 +63,6 @@ pub fn model(configured: &str) -> String {
         .ok()
         .filter(|m| !m.is_empty())
         .unwrap_or_else(|| DEFAULT_MODEL.to_string())
-}
-
-pub fn complete(
-    api_key: &str,
-    model: &str,
-    prompt_addition: &str,
-    before: &str,
-    after: &str,
-) -> Result<String, String> {
-    let user_message = format!(
-        "<sql_before_cursor>{before}</sql_before_cursor>\n<sql_after_cursor>{after}</sql_after_cursor>\n\
-         Provide the completion to insert at the cursor."
-    );
-    let text = ask(
-        api_key,
-        model,
-        &system_prompt(SYSTEM_PROMPT, prompt_addition),
-        &user_message,
-        512,
-    )?;
-    // Empty when the model has nothing to add at the cursor — typically
-    // after a statement that is already complete.
-    Ok(text)
 }
 
 /// Ask for `statement` corrected so that `problems` (one line each, as

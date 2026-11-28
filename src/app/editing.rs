@@ -1,5 +1,5 @@
 //! Editor commands: the cmd-p palette, snippets and their tab stops, format, comment toggling,
-//! problem navigation, and AI completion and fix suggestions.
+//! problem navigation, and AI edit suggestions.
 
 use std::rc::Rc;
 
@@ -13,7 +13,7 @@ use gpui_component::{
     ActiveTheme as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Escape as InputEscape, IndentInline, RopeExt as _},
+    input::{EditorState, Escape as InputEscape, IndentInline, RopeExt as _},
     list::{List, ListEvent, ListState},
     v_flex,
 };
@@ -228,6 +228,10 @@ impl PgGuiApp {
         self.tabs[self.active_tab].snippet_mode = false;
     }
 
+    /// AI Complete (cmd-i / ctrl-space): a fix for the errors in the
+    /// statement under the cursor when it has any, otherwise the dialog
+    /// asking what to change. Either way the answer is only a suggestion
+    /// until the user applies it.
     pub(in crate::app) fn ai_complete(
         &mut self,
         _: &AiComplete,
@@ -239,7 +243,7 @@ impl PgGuiApp {
         }
         let Some(key) = ai::api_key(&self.config.ai_api_key) else {
             self.set_status(
-                "AI completion needs an API key: set ai_api_key in config.json or ANTHROPIC_API_KEY in the environment",
+                "AI needs an API key: set ai_api_key in config.json or ANTHROPIC_API_KEY in the environment",
                 cx,
             );
             return;
@@ -253,52 +257,16 @@ impl PgGuiApp {
             return;
         }
 
-        let (before, after) = {
-            let state = self.editor().read(cx);
-            let text = state.value().to_string();
-            let mut cursor = state.cursor().min(text.len());
-            while cursor > 0 && !text.is_char_boundary(cursor) {
-                cursor -= 1;
-            }
-            (text[..cursor].to_string(), text[cursor..].to_string())
-        };
-
-        self.ai_running = true;
-        self.set_status("AI completing…", cx);
-
-        cx.spawn_in(window, async move |this, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    ai::complete(&key, &model, &prompt_addition, &before, &after)
-                })
-                .await;
-
-            this.update_in(cx, |this, window, cx| {
-                this.ai_running = false;
-                match result {
-                    Ok(completion) if completion.is_empty() => this.prompt_ai_change(window, cx),
-                    Ok(completion) => {
-                        this.editor().update(cx, |state, cx| {
-                            state.insert(completion, window, cx);
-                            state.focus(window, cx);
-                        });
-                        this.set_status("AI completion inserted", cx);
-                    }
-                    Err(err) => this.set_status(format!("AI error: {err}"), cx),
-                }
-            })
-            .ok();
-        })
-        .detach();
+        self.prompt_ai_change(window, cx);
     }
 
-    /// The statement under the cursor with the language server's errors in
-    /// it, when it has any: the case where AI Complete fixes the statement
-    /// instead of continuing it.
+    /// The selection (or without one, the statement under the cursor) with
+    /// the language server's errors in it, when it has any: the case where
+    /// AI Complete offers a fix instead of asking what to change.
     fn statement_problems(&self, cx: &Context<Self>) -> Option<StatementEdit> {
         let state = self.editor().read(cx);
         let script = state.value().to_string();
-        let range = statement::at(&script, state.cursor())?;
+        let range = selection(state).or_else(|| statement::at(&script, state.cursor()))?;
         let statement = &script[range.clone()];
         let problems: Vec<String> = state
             .diagnostics()?
@@ -321,33 +289,48 @@ impl PgGuiApp {
         })
     }
 
-    /// The model had nothing to add at the cursor: ask the user what to
-    /// change instead, and rewrite the statement under the cursor (or write
-    /// one there, in a script without any) to match.
+    /// Ask the user what to change, then have the model rewrite the
+    /// selection, or without one the statement the cursor is in, to match —
+    /// or, with the cursor outside every statement, write a new one there.
     fn prompt_ai_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_status("AI had nothing to add — describe the change you want", cx);
+        // Taken now: the selection is what the user is looking at when they
+        // describe the change.
+        let (script, range) = {
+            let state = self.editor().read(cx);
+            let script = state.value().to_string();
+            let cursor = state.cursor().min(script.len());
+            let range = selection(state).unwrap_or_else(|| {
+                statement::ranges(&script)
+                    .into_iter()
+                    .find(|range| (range.start..=range.end).contains(&cursor))
+                    .unwrap_or(cursor..cursor)
+            });
+            (script, range)
+        };
+        let scope = if range.is_empty() {
+            "a new statement"
+        } else if self.editor().read(cx).selected_range() == range {
+            "the selection"
+        } else {
+            "the statement"
+        };
+        self.set_status(format!("Describe the change you want to {scope}"), cx);
         Self::prompt_name(
             "Ask AI",
             String::new(),
             window,
             cx,
-            |this, instruction, window, cx| {
+            move |this, instruction, window, cx| {
                 let Some(key) = ai::api_key(&this.config.ai_api_key) else {
                     return;
                 };
                 let model = ai::model(&this.config.ai_model);
                 let prompt_addition = this.config.ai_prompt.clone();
-                let edit = {
-                    let state = this.editor().read(cx);
-                    let script = state.value().to_string();
-                    let cursor = state.cursor().min(script.len());
-                    let range = statement::at(&script, cursor).unwrap_or(cursor..cursor);
-                    StatementEdit {
-                        statement: script[range.clone()].to_string(),
-                        script,
-                        range,
-                        ask: Ask::Change(instruction.to_string()),
-                    }
+                let edit = StatementEdit {
+                    statement: script[range.clone()].to_string(),
+                    script: script.clone(),
+                    range: range.clone(),
+                    ask: Ask::Change(instruction.to_string()),
                 };
                 this.ai_suggest(key, model, prompt_addition, edit, window, cx);
             },
@@ -738,4 +721,12 @@ fn diff_view(diff: &[ai::DiffLine], cx: &App) -> Div {
         );
     }
     lines
+}
+
+/// The editor's selection as a byte range, when it holds more than
+/// whitespace: what an AI request is limited to when there is one.
+fn selection(state: &EditorState) -> Option<std::ops::Range<usize>> {
+    let range = state.selected_range();
+    let text = state.value();
+    (!text[range.clone()].trim().is_empty()).then_some(range)
 }
