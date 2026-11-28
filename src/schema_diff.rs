@@ -7,7 +7,9 @@
 //! and works on models alone.
 
 pub mod diff;
+pub mod load;
 pub mod model;
+pub mod script;
 
 pub use model::SchemaModel;
 
