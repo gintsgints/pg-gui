@@ -7,20 +7,28 @@ CALL / SELECT function() flows.
 
 `docker-compose.yml` mounts this folder as the container's
 `/docker-entrypoint-initdb.d`, so it is both the checked-in source of the
-sample schema and the seed that creates it. One folder per schema, a folder
-per object type inside it, one file per object:
+sample schema and the seed that creates it. One folder per database, one
+folder per schema inside it, a folder per object type inside that, one file
+per object:
 
 ```
-app/
-  schemas/     V.0.03.01.1__app.sql
-  tables/      V.0.06.01.1__customers.sql, V.0.06.02.1__orders.sql, …
-  functions/   R.0.07.01.1__add.sql, …
-  views/       R.0.08.01.1__customer_open_order_total_ammount.sql
-  upgrade/     V.2026.09.06.10.42__customers.sql, …
-public/
-  extensions/  R.0.01.01.1__pg_stat_statements.sql, R.0.01.02.1__pldbgapi.sql
-grants/        R.0.15.01.1__pgui_search_path.sql
+pgui_test/
+  app/
+    tables/      V.0.06.01.1__customers.sql, V.0.06.02.1__orders.sql, …
+    functions/   R.0.07.01.1__add.sql, …
+    views/       R.0.08.01.1__customer_open_order_total_amount.sql
+    upgrade/     V.2026.09.06.10.42__customers.sql, …
+  public/
+    extensions/  R.0.01.01.1__pg_stat_statements.sql, R.0.01.02.1__pldbgapi.sql
+    schemas/     V.0.03.01.1__app.sql
+    grants/      R.0.15.01.1__pgui_search_path.sql
 ```
+
+The database folder named like `POSTGRES_DB` in `docker-compose.yml`
+(`pgui_test`) is the one the postgres entrypoint has already created; any
+other database folder is created by the script (`CREATE DATABASE <folder>`)
+before its scripts run. Databases are seeded one after another, in name
+order, each on its own connection, so nothing in one may depend on another.
 
 The object types, in run order:
 
@@ -49,20 +57,23 @@ Only the folders that hold a file need to exist; the script skips the rest.
 
 The schema folder names the schema the object lives in; the file's own name
 then drops it (`app/tables/…__feature_flags.sql`, not `…__app_feature_flags`).
-The sample objects all live in `app`; `public` holds only the extensions,
-whose `pldbg_*` functions pg-gui's debugger calls unqualified.
+The sample objects all live in `app`; `public` holds the extensions, whose
+`pldbg_*` functions pg-gui's debugger calls unqualified, the `CREATE SCHEMA`
+for `app`, and the `pgui` search_path setting.
 
 Every script qualifies the names it creates and touches (`app.orders`), body
 of a routine included. The `pgui` search_path that would let it write `orders`
-is set in `grants/`, the last folder to run, and only takes effect for later
+is set in `public/grants/`, the last folder to run, and only takes effect for later
 sessions anyway; a `LANGUAGE sql` body is resolved at creation, and a plpgsql
 body at call time against the *caller's* search_path, so neither may rely on
 it.
-Objects that belong to no schema — roles, and role settings such as the
-`pgui` search_path in `grants/` — sit in a type folder at the top level
-instead, with no schema above them.
+Objects that belong to no database — roles — sit in a type folder at the top
+level instead (`roles/`), with no database above them; those run first, on
+`POSTGRES_DB`, before any database is seeded. Objects that belong to a
+database but no schema may likewise sit in a type folder directly under the
+database (`pgui_test/extensions/`).
 
-Upgrades go under the schema they change (`app/upgrade/`). Their timestamps
+Upgrades go under the schema they change (`pgui_test/app/upgrade/`). Their timestamps
 are still one global order: the script sorts every schema's `upgrade/`
 together by file name, so an `app` upgrade written before a `billing` one runs
 first. An upgrade that spans schemas goes under the one it mainly changes. The
@@ -70,8 +81,9 @@ file panel's Run Selected Scripts does not merge like that — it runs folder by
 folder — so when replaying upgrades by hand across several schemas, run each
 schema's in timestamp order yourself.
 
-The script runs one object type at a time across every schema: it gathers
-`<type>/` and every `<schema>/<type>/`, and sorts them by file name, so the
+Within a database the script runs one object type at a time across every
+schema: it gathers `<database>/<type>/` and every
+`<database>/<schema>/<type>/`, and sorts them by file name, so the
 schema folders never decide run order — `dependency_order` does (or, in
 `upgrade/`, the timestamp). A table in one schema that references a table in
 another just takes a higher number, as `orders` does over `customers`.
@@ -101,8 +113,8 @@ Naming — one scheme, `V` or `R` picking how the file is applied:
 `/docker-entrypoint-initdb.d/*` and **ignores directories**, so it never sees
 these folders; the script walks them itself, in the dependency order listed
 above, and runs each folder's `V*` scripts before its `R*` ones. Adding a file
-— or a whole new schema folder — needs no change to the script; a new object
-type does.
+— or a whole new schema or database folder — needs no change to the script; a
+new object type does.
 
 `<schema>/upgrade/` is where a schema stops being a fresh create. A `CREATE`
 file under `<schema>/tables/`, `<schema>/types/`, `<schema>/views/`, …
@@ -148,9 +160,10 @@ Two placements are deliberate and worth keeping:
   it a folder after `views`.
 
 Anything that is *not* meant to run at init must stay inside a folder the
-script does not walk — that is what `examples/` is for. Since every top-level
-folder is read as a schema, `examples/` must not hold a subfolder named after
-an object type, and a schema cannot be named after one either. A loose `*.sql` or
+script does not walk — that is what `examples/` is for (the script skips it by
+name). Every other top-level folder is read as a database unless it is named
+after an object type, and every folder inside a database as a schema unless it
+is; so neither a database nor a schema can be named after an object type. A loose `*.sql` or
 `*.sh` at the top level of this directory would be picked up and executed by
 the postgres entrypoint itself.
 

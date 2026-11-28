@@ -6,7 +6,7 @@ procedure step by step.
 
 ## The target
 
-`app.place_order` (from `sql/app/functions/R.0.07.04.1__place_order.sql`) is a plpgsql procedure with
+`app.place_order` (from `sql/pgui_test/app/functions/R.0.07.04.1__place_order.sql`) is a plpgsql procedure with
 two statements: it inserts a row into `app.orders`, then a row into `app.order_events`.
 The `pgui` role has `app` on its `search_path`, so the unqualified names below
 resolve.
@@ -56,7 +56,7 @@ backend.
   `SELECT pldbg_oid_debug('place_order'::regproc::oid);` before the `CALL`; the
   backend then waits for a debugger to attach. Global mode is what a GUI uses.
 - **Schema** — the extension installs into `public` (no `SCHEMA` clause in
-  `sql/public/extensions/R.0.01.02.1__pldbgapi.sql`), so unqualified `pldbg_*` names
+  `sql/pgui_test/public/extensions/R.0.01.02.1__pldbgapi.sql`), so unqualified `pldbg_*` names
   resolve. If
   moved to a dedicated schema, qualify every call (`debug.pldbg_*`).
 - **Cleanup** — `SELECT pldbg_abort_target(1);` kills a trapped execution instead
