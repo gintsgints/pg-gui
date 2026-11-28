@@ -80,8 +80,8 @@ fn step_row(n: u32) -> u32 {
 /// sits where [`App::toggle_breakpoint`] expects it, and tall enough to
 /// show every line of the procedure: the default height cuts the last
 /// statement's line in half, and its breakpoint dot with it.
-fn launch(schema: &Schema, procedure: &str) -> App {
-    App::launch_for_results_with(Some(schema.url()), procedure, |seed| {
+fn launch(url: &str, procedure: &str) -> App {
+    App::launch_for_results_with(Some(url), procedure, |seed| {
         seed["editor_height"] = serde_json::Value::from(EDITOR_HEIGHT);
     })
 }
@@ -92,7 +92,7 @@ fn step_over_and_continue_procedure() {
         return;
     };
     let procedure = create_steps_procedure(&mut schema);
-    let mut app = launch(&schema, &procedure);
+    let mut app = launch(schema.url(), &procedure);
     app.start_debug(true);
 
     // Stopped on entry, nothing has run. Step Over until the first
@@ -129,7 +129,7 @@ fn breakpoints_stop_where_set() {
         return;
     };
     let procedure = create_steps_procedure(&mut schema);
-    let mut app = launch(&schema, &procedure);
+    let mut app = launch(schema.url(), &procedure);
 
     // Breakpoints on the second and third statements, and no stop on entry:
     // the session runs by itself up to the first of them.
@@ -157,7 +157,7 @@ fn breakpoints_toggled_mid_session() {
         return;
     };
     let procedure = create_steps_procedure(&mut schema);
-    let mut app = launch(&schema, &procedure);
+    let mut app = launch(schema.url(), &procedure);
 
     app.toggle_breakpoint(step_row(2));
     app.toggle_breakpoint(step_row(3));
@@ -173,6 +173,63 @@ fn breakpoints_toggled_mid_session() {
     app.press(&[], Key::F5);
     wait_steps(&mut app, &mut schema, 3);
     hold_steps(&mut schema, 3);
+
+    app.press(&[], Key::F5);
+    wait_steps(&mut app, &mut schema, 4);
+
+    app.quit();
+}
+
+/// `schema`'s connection string with its own `search_path`, set the way a
+/// user would in the connection dialog: `options=-c search_path=<schema>`.
+/// That replaces the role's path, so the schema `pldbgapi` was created in
+/// is no longer on it.
+fn url_with_search_path(schema: &Schema) -> String {
+    let url = schema.url();
+    let separator = if url.contains('?') { '&' } else { '?' };
+    format!(
+        "{url}{separator}options=-c%20search_path%3D{}",
+        schema.name()
+    )
+}
+
+/// Whether the `pldbgapi` functions resolve unqualified on `url`.
+fn pldbgapi_on_path(url: &str) -> bool {
+    let mut client = postgres::Client::connect(url, postgres::NoTls)
+        .unwrap_or_else(|err| panic!("e2e database: {err}"));
+    client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_extension e \
+             JOIN pg_namespace n ON n.oid = e.extnamespace \
+             WHERE e.extname = 'pldbgapi' AND n.nspname = ANY (current_schemas(false)))",
+            &[],
+        )
+        .unwrap_or_else(|err| panic!("e2e database: {err}"))
+        .get(0)
+}
+
+/// pgdap calls the `pldbg_*` functions unqualified, so a connection whose
+/// `search_path` leaves out the extension's schema used to fail every launch
+/// with "function `pldbg_create_listener()` does not exist".
+#[test]
+fn debugs_on_a_connection_with_its_own_search_path() {
+    let Some(mut schema) =
+        Schema::create("debugger::debugs_on_a_connection_with_its_own_search_path")
+    else {
+        return;
+    };
+    let procedure = create_steps_procedure(&mut schema);
+    let url = url_with_search_path(&schema);
+    assert!(
+        !pldbgapi_on_path(&url),
+        "the scenario needs pldbgapi off the connection's search_path"
+    );
+    let mut app = launch(&url, &procedure);
+
+    app.toggle_breakpoint(step_row(2));
+    app.start_debug(false);
+    wait_steps(&mut app, &mut schema, 1);
+    hold_steps(&mut schema, 1);
 
     app.press(&[], Key::F5);
     wait_steps(&mut app, &mut schema, 4);
