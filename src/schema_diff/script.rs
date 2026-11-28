@@ -18,7 +18,7 @@ use std::fmt::{self, Write as _};
 
 use crate::db::{quote_ident, quote_literal};
 
-use super::diff::{self, Delta, EnumPosition, SchemaDiff, TableAlter, TableChange};
+use super::diff::{self, Delta, EnumPosition, ObjectKind, SchemaDiff, TableAlter, TableChange};
 use super::model::{
     Attribute, Column, Constraint, ConstraintKind, Domain, Extension, Identity, Index, ObjectKey,
     QualifiedName, Routine, RoutineKey, RoutineKind, Schema, SchemaModel, Sequence, Table, Trigger,
@@ -48,6 +48,8 @@ pub struct Header<'a> {
     pub source: &'a str,
     pub target: &'a str,
     pub generated_at: &'a str,
+    /// The kinds the diff was limited to ([`SchemaDiff::only`]).
+    pub kinds: &'a [ObjectKind],
 }
 
 /// A difference the script does not apply.
@@ -1344,6 +1346,7 @@ impl Builder<'_> {
         let _ = writeln!(text, "--   target:    {}", header.target);
         let _ = writeln!(text, "--   generated: {}", header.generated_at);
         let _ = writeln!(text, "--   mode:      {}", self.mode);
+        let _ = writeln!(text, "--   objects:   {}", objects(header.kinds));
         let _ = writeln!(
             text,
             "--\n-- Running this script makes the target's schemas match the source's."
@@ -1415,6 +1418,19 @@ impl Builder<'_> {
             extra: self.extra,
         }
     }
+}
+
+/// The header's `objects:` value: `all`, or the kinds compared.
+fn objects(kinds: &[ObjectKind]) -> String {
+    if ObjectKind::ALL.iter().all(|kind| kinds.contains(kind)) {
+        return "all".to_owned();
+    }
+    let labels: Vec<String> = ObjectKind::ALL
+        .iter()
+        .filter(|kind| kinds.contains(kind))
+        .map(|kind| kind.label().to_lowercase())
+        .collect();
+    format!("{} only", labels.join(", "))
 }
 
 fn section(text: &mut String, title: &str, lines: Vec<String>) {
@@ -1687,6 +1703,7 @@ mod tests {
         source: "dev",
         target: "prod",
         generated_at: "2026-11-28 12:00",
+        kinds: &ObjectKind::ALL,
     };
 
     fn script(target: &SchemaModel, source: &SchemaModel, mode: Mode) -> Script {
@@ -1901,6 +1918,45 @@ mod tests {
         let retyped = at(&text, r#"ALTER COLUMN "total" TYPE numeric"#);
         let created = at(&text, r#"CREATE VIEW "app"."totals" AS"#);
         assert!(dropped < retyped && retyped < created);
+    }
+
+    #[test]
+    fn a_tables_only_script_still_rebuilds_the_views_its_changes_need() {
+        let mut target = model_with_table(vec![column("total", "integer")]);
+        target.views.insert(
+            name("totals"),
+            view(" SELECT total FROM app.orders;", &[("total", "integer")]),
+        );
+        target
+            .views
+            .insert(name("unrelated"), view(" SELECT 1;", &[]));
+        depend(&mut target, "totals", "orders");
+        let mut source = model_with_table(vec![column("total", "numeric")]);
+        source.views.insert(
+            name("totals"),
+            view(" SELECT total FROM app.orders;", &[("total", "numeric")]),
+        );
+        source.views.insert(name("new"), view(" SELECT 2;", &[]));
+
+        let kinds = [ObjectKind::Table, ObjectKind::Function];
+        let header = Header {
+            kinds: &kinds,
+            ..HEADER
+        };
+        let text = render(
+            &diff(&target, &source).only(&kinds),
+            &target,
+            &source,
+            &header,
+            Mode::Full,
+        )
+        .expect("script renders")
+        .text;
+        assert!(text.contains("--   objects:   tables, functions only"));
+        assert!(text.contains(r#"DROP VIEW "app"."totals";"#));
+        assert!(text.contains(r#"CREATE VIEW "app"."totals" AS"#));
+        assert!(!text.contains(r#""app"."new""#));
+        assert!(!text.contains(r#""app"."unrelated""#));
     }
 
     #[test]

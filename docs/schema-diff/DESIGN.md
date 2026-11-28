@@ -129,6 +129,14 @@ The script runs in two fixed phases, with a dependency sort inside each one.
 - **Dialog fields:**
   - source connection (any saved connection)
   - schema set (checkboxes)
+  - object types (checkboxes, all ticked by default): schemas, extensions,
+    types, sequences, tables (with their columns, constraints, indexes and
+    triggers), views, materialized views, functions, procedures. The diff is
+    filtered (`SchemaDiff::only`) before rendering, the models are not, so a
+    kept change still drops and re-creates the views it forces in Full mode
+    even with views unticked — otherwise it could not be applied. An unticked
+    kind is simply not compared: nothing about it is listed as skipped or
+    extra.
   - mode (Additive / Full)
 - **The target is always the active connection.** The generated script lands
   in a new untitled tab, which belongs to the active connection, so the script
@@ -136,7 +144,7 @@ The script runs in two fixed phases, with a dependency sort inside each one.
   target.
 - Both models load on background threads, with progress in the status bar.
 - **The script is the report** (there is no diff tree in v1):
-  - header: source, target, timestamp, mode; a warning when the server major
+  - header: source, target, timestamp, mode, the object types compared; a warning when the server major
     versions differ (section 8); counts of ignored partitions and inheritance
     links (section 9)
   - `Skipped — needs Full mode` and `Extra in target` sections

@@ -26,7 +26,7 @@ use gpui_component::{
 
 use crate::app::{PgGuiApp, mask_credentials};
 use crate::schema_diff::ModelSource as _;
-use crate::schema_diff::diff::diff;
+use crate::schema_diff::diff::{ObjectKind, diff};
 use crate::schema_diff::load::ConnectionSource;
 use crate::schema_diff::script::{Header, Mode, Script, render};
 use crate::{CompareSchemas, db};
@@ -39,6 +39,8 @@ struct CompareForm {
     /// The selected source's schemas, each with whether it is ticked;
     /// `None` while they load.
     schemas: Option<Result<Vec<(String, bool)>, String>>,
+    /// The object kinds to compare, in [`ObjectKind::ALL`] order.
+    kinds: Vec<ObjectKind>,
     mode: Mode,
     /// Bumped on every source pick, so a schema list that arrives for an
     /// earlier pick is dropped.
@@ -56,6 +58,10 @@ impl CompareForm {
             _ => Vec::new(),
         }
     }
+
+    fn ready(&self) -> bool {
+        !self.kinds.is_empty() && !self.chosen_schemas().is_empty()
+    }
 }
 
 /// Starts a comparison from the dialog's form; whether the dialog may close.
@@ -65,6 +71,7 @@ type Start = Rc<dyn Fn(&mut Window, &mut App) -> bool>;
 struct Request {
     source: ConnectionSource,
     schemas: Vec<String>,
+    kinds: Vec<ObjectKind>,
     mode: Mode,
 }
 
@@ -103,6 +110,7 @@ impl PgGuiApp {
             sources,
             source: 0,
             schemas: None,
+            kinds: ObjectKind::ALL.to_vec(),
             mode: Mode::Additive,
             generation: 0,
         });
@@ -126,8 +134,7 @@ impl PgGuiApp {
                 let (app, form) = (app.clone(), form.clone());
                 Rc::new(move |window: &mut Window, cx: &mut App| {
                     let state = form.read(cx);
-                    let schemas = state.chosen_schemas();
-                    if schemas.is_empty() {
+                    if !state.ready() {
                         return false;
                     }
                     let (label, url) = state.sources[state.source].clone();
@@ -136,7 +143,8 @@ impl PgGuiApp {
                             label,
                             conn_str: url,
                         },
-                        schemas,
+                        schemas: state.chosen_schemas(),
+                        kinds: state.kinds.clone(),
                         mode: state.mode,
                     };
                     app.update(cx, |this, cx| this.start_compare(request, window, cx))
@@ -145,7 +153,7 @@ impl PgGuiApp {
                 })
             };
             let state = form.read(cx);
-            let ready = !state.chosen_schemas().is_empty();
+            let ready = state.ready();
             let muted = cx.theme().muted_foreground;
             let heading = |text: &str| div().text_sm().text_color(muted).child(text.to_string());
             let confirm = start.clone();
@@ -172,6 +180,12 @@ impl PgGuiApp {
                                 .gap_1()
                                 .child(heading("Schemas"))
                                 .child(schema_list(&form, state, cx)),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(heading("Object types"))
+                                .child(kind_list(&form, state)),
                         )
                         .child(
                             v_flex()
@@ -277,9 +291,10 @@ fn compare(request: &Request, target: &ConnectionSource) -> Result<Script, Strin
         source: &source_label,
         target: &target_label,
         generated_at: &generated_at,
+        kinds: &request.kinds,
     };
     render(
-        &diff(&target_model, &source_model),
+        &diff(&target_model, &source_model).only(&request.kinds),
         &target_model,
         &source_model,
         &header,
@@ -392,6 +407,31 @@ fn schema_list(
             },
         ))),
     }
+}
+
+fn kind_list(form: &Entity<CompareForm>, state: &CompareForm) -> impl gpui::IntoElement {
+    h_flex()
+        .flex_wrap()
+        .gap_x_4()
+        .gap_y_1()
+        .children(ObjectKind::ALL.into_iter().enumerate().map(|(ix, kind)| {
+            let form = form.downgrade();
+            Checkbox::new(("kind", ix))
+                .label(kind.label())
+                .checked(state.kinds.contains(&kind))
+                .on_click(move |checked, window, cx| {
+                    form.update(cx, |form, cx| {
+                        form.kinds.retain(|other| *other != kind);
+                        if *checked {
+                            form.kinds.push(kind);
+                            form.kinds.sort();
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                    window.refresh();
+                })
+        }))
 }
 
 fn mode_choice(form: &Entity<CompareForm>, mode: Mode) -> impl gpui::IntoElement {

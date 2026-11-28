@@ -14,8 +14,8 @@
 use std::collections::BTreeMap;
 
 use super::model::{
-    Attribute, Column, Constraint, Extension, Index, QualifiedName, Routine, RoutineKey, Schema,
-    SchemaModel, Sequence, Table, Trigger, UserType, View,
+    Attribute, Column, Constraint, Extension, Index, QualifiedName, Routine, RoutineKey,
+    RoutineKind, Schema, SchemaModel, Sequence, Table, Trigger, UserType, View,
 };
 
 /// How one object differs between the two sides.
@@ -118,6 +118,101 @@ impl SchemaDiff {
             && self.sequences.is_empty()
             && self.types.is_empty()
             && self.routines.is_empty()
+    }
+}
+
+/// The kinds of object a comparison can be limited to, in the dialog's
+/// order. One per list of a [`SchemaDiff`], except that routines split into
+/// functions and procedures; a table brings its columns, constraints,
+/// indexes and triggers with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ObjectKind {
+    Schema,
+    Extension,
+    Type,
+    Sequence,
+    Table,
+    View,
+    MaterializedView,
+    Function,
+    Procedure,
+}
+
+impl ObjectKind {
+    pub const ALL: [Self; 9] = [
+        Self::Schema,
+        Self::Extension,
+        Self::Type,
+        Self::Sequence,
+        Self::Table,
+        Self::View,
+        Self::MaterializedView,
+        Self::Function,
+        Self::Procedure,
+    ];
+
+    /// Plural, as the dialog's checkbox and the script header name it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Schema => "Schemas",
+            Self::Extension => "Extensions",
+            Self::Type => "Types",
+            Self::Sequence => "Sequences",
+            Self::Table => "Tables",
+            Self::View => "Views",
+            Self::MaterializedView => "Materialized views",
+            Self::Function => "Functions",
+            Self::Procedure => "Procedures",
+        }
+    }
+
+    fn of_routine(kind: RoutineKind) -> Self {
+        match kind {
+            RoutineKind::Function => Self::Function,
+            RoutineKind::Procedure => Self::Procedure,
+        }
+    }
+}
+
+impl SchemaDiff {
+    /// Only the differences of the given kinds. A routine whose kind differs
+    /// between the two sides stays when either kind is kept.
+    ///
+    /// The models themselves are untouched, so the script still re-creates
+    /// the views a kept change forces it to, even with views left out:
+    /// without them the change could not be applied at all.
+    pub fn only(mut self, kinds: &[ObjectKind]) -> Self {
+        let keep = |kind| kinds.contains(&kind);
+        if !keep(ObjectKind::Schema) {
+            self.schemas.clear();
+        }
+        if !keep(ObjectKind::Extension) {
+            self.extensions.clear();
+        }
+        if !keep(ObjectKind::Type) {
+            self.types.clear();
+        }
+        if !keep(ObjectKind::Sequence) {
+            self.sequences.clear();
+        }
+        if !keep(ObjectKind::Table) {
+            self.tables.clear();
+        }
+        if !keep(ObjectKind::View) {
+            self.views.clear();
+        }
+        if !keep(ObjectKind::MaterializedView) {
+            self.matviews.clear();
+        }
+        self.routines.retain(|delta| {
+            let kept = |routine: &Routine| keep(ObjectKind::of_routine(routine.kind));
+            match delta {
+                Delta::Added { source, .. } => kept(source),
+                Delta::Removed { target, .. } => kept(target),
+                Delta::Changed { target, source, .. } => kept(target) || kept(source),
+            }
+        });
+        self
     }
 }
 
@@ -384,7 +479,7 @@ fn alter_table(target: &Table, source: &Table) -> TableAlter {
 
 #[cfg(test)]
 mod tests {
-    use super::super::model::{ConstraintKind, RoutineKind, TypeKind};
+    use super::super::model::{ConstraintKind, TypeKind};
     use super::*;
 
     fn column(name: &str, data_type: &str) -> Column {
@@ -458,6 +553,41 @@ mod tests {
         assert!(
             matches!(&result.tables[..], [TableChange::Added { name, .. }] if *name == orders())
         );
+    }
+
+    #[test]
+    fn only_keeps_the_chosen_kinds() {
+        let routine = |kind| Routine {
+            kind,
+            result: None,
+            definition: String::new(),
+            comment: None,
+        };
+        let key = |name: &str| RoutineKey {
+            name: QualifiedName::new("app", name),
+            identity_args: String::new(),
+        };
+        let mut source = SchemaModel::default();
+        source.schemas.insert("app".into(), Schema::default());
+        source.tables.insert(orders(), table(Vec::new()));
+        source
+            .routines
+            .insert(key("f"), routine(RoutineKind::Function));
+        source
+            .routines
+            .insert(key("p"), routine(RoutineKind::Procedure));
+        let full = diff(&SchemaModel::default(), &source);
+
+        let tables = full.clone().only(&[ObjectKind::Table]);
+        assert_eq!(tables.tables.len(), 1);
+        assert_eq!(tables.schemas, Vec::new());
+        assert_eq!(tables.routines, Vec::new());
+
+        let procedures = full.clone().only(&[ObjectKind::Procedure]);
+        assert_eq!(procedures.tables, Vec::new());
+        assert!(matches!(&procedures.routines[..], [delta] if *delta.key() == key("p")));
+
+        assert_eq!(full.clone().only(&ObjectKind::ALL), full);
     }
 
     #[test]

@@ -658,7 +658,7 @@ fn oid(row: &SimpleQueryRow, ix: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::super::diff::diff;
+    use super::super::diff::{ObjectKind, diff};
     use super::super::script::{Header, Mode, render};
     use super::*;
 
@@ -752,6 +752,7 @@ mod tests {
             source: "docker",
             target: "empty",
             generated_at: "test",
+            kinds: &ObjectKind::ALL,
         };
         let script = render(
             &diff(&target, &source),

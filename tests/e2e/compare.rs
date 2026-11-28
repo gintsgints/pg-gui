@@ -271,3 +271,33 @@ fn unticked_schemas_are_left_out() {
 
     app.quit();
 }
+
+#[test]
+fn unticked_object_types_are_left_out() {
+    let Some(databases) = Databases::create("compare::unticked_object_types_are_left_out", 2)
+    else {
+        return;
+    };
+    databases.execute(
+        SOURCE,
+        "create schema s;
+         create table s.kept (id int);
+         create function s.skipped() returns int language sql as 'select 1';",
+    );
+    databases.execute(TARGET, "create schema s;");
+    let mut app = launch(&databases);
+
+    let script = compare(&mut app, |app| {
+        app.click_text("the Functions checkbox", |text| {
+            harness::reads_as(text, "Functions")
+        });
+    });
+    assert_contains(&script, "--   objects:   schemas, extensions, types");
+    assert_contains(&script, r#"CREATE TABLE "s"."kept""#);
+    assert!(
+        !script.contains("skipped"),
+        "the unticked object type is not compared:\n{script}"
+    );
+
+    app.quit();
+}
