@@ -7,7 +7,7 @@
 //! real one. Collections are `BTreeMap`s keyed by identity (design §3), which
 //! keeps a diff walk and the generated script in a stable order.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// A schema-qualified object name. Ordered by schema, then name.
@@ -55,6 +55,30 @@ pub struct SchemaModel {
     /// Tables that inherit from another one. They are compared as plain
     /// tables with the link ignored, which the header says by name.
     pub inheritance_children: Vec<QualifiedName>,
+    /// What each object depends on, from `pg_depend` / `pg_rewrite`, between
+    /// modelled objects only. The script orders view and type statements by
+    /// it, and finds the views a change forces it to re-create. plpgsql
+    /// bodies are not tracked here, nor by Postgres.
+    pub dependencies: BTreeMap<ObjectKey, BTreeSet<ObjectKey>>,
+}
+
+/// An object as a dependency edge names it. Tables, views, materialized
+/// views and sequences share `pg_class`, so they share one variant.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ObjectKey {
+    Relation(QualifiedName),
+    Type(QualifiedName),
+    Routine(RoutineKey),
+}
+
+impl fmt::Display for ObjectKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Relation(name) => write!(f, "{name}"),
+            Self::Type(name) => write!(f, "type {name}"),
+            Self::Routine(key) => write!(f, "{key}"),
+        }
+    }
 }
 
 impl SchemaModel {
@@ -107,7 +131,9 @@ pub struct Column {
     /// `pg_get_expr` of the default. Empty for a generated column, whose
     /// expression is in `generated` instead.
     pub default: Option<String>,
-    /// Only when it differs from the type's default collation.
+    /// Only when it differs from the type's default collation, as a quoted,
+    /// ready-to-splice name (`"C"`, `pg_catalog."default"`) — the same holds
+    /// for every `collation` field.
     pub collation: Option<String>,
     pub identity: Option<Identity>,
     /// The expression of a `GENERATED ALWAYS AS (…) STORED` column.

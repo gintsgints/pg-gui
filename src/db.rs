@@ -823,13 +823,13 @@ pub struct ColumnInfo {
 }
 
 /// Quote a string as a SQL literal, doubling embedded single quotes.
-fn quote_literal(value: &str) -> String {
+pub(crate) fn quote_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
 /// Quote a string as a SQL identifier, doubling embedded double quotes, so a
 /// name with mixed case or special characters round-trips in generated DDL.
-fn quote_ident(value: &str) -> String {
+pub(crate) fn quote_ident(value: &str) -> String {
     format!("\"{}\"", value.replace('"', "\"\""))
 }
 
