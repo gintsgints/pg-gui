@@ -31,8 +31,14 @@ within the statement. Respond with ONLY the corrected statement, complete, to re
 Change only what the errors require and keep the rest — formatting, casing, comments — as written. \
 No markdown fences, no commentary, no explanation — output raw SQL text only.";
 
-/// Output cap for a fix. A fix returns the whole statement, which may be a
-/// routine body far longer than any completion.
+const REVISE_SYSTEM_PROMPT: &str = "You edit PostgreSQL statements in a SQL editor. \
+The user provides one statement and a description of the change they want; an empty statement \
+means they want a new one written. Respond with ONLY the resulting SQL, complete, to replace the \
+original. Keep everything the request does not touch — formatting, casing, comments — as written. \
+No markdown fences, no commentary, no explanation — output raw SQL text only.";
+
+/// Output cap for a fix or a requested change. Both return the whole
+/// statement, which may be a routine body far longer than any completion.
 const FIX_MAX_TOKENS: u32 = 8192;
 
 /// The key to use for completions: the one configured in the app config,
@@ -80,11 +86,9 @@ pub fn complete(
         &user_message,
         512,
     )?;
-    if text.is_empty() {
-        Err("empty completion".to_string())
-    } else {
-        Ok(text)
-    }
+    // Empty when the model has nothing to add at the cursor — typically
+    // after a statement that is already complete.
+    Ok(text)
 }
 
 /// Ask for `statement` corrected so that `problems` (one line each, as
@@ -112,6 +116,35 @@ pub fn fix(
     let text = strip_fences(&text);
     if text.is_empty() {
         Err("the model returned no fix".to_string())
+    } else {
+        Ok(text.to_string())
+    }
+}
+
+/// Ask for `statement` rewritten as `instruction` describes; an empty
+/// statement asks for a new one. The answer is the whole statement, to
+/// replace the original.
+pub fn revise(
+    api_key: &str,
+    model: &str,
+    prompt_addition: &str,
+    statement: &str,
+    instruction: &str,
+) -> Result<String, String> {
+    let user_message = format!(
+        "<statement>{statement}</statement>\n<request>{instruction}</request>\n\
+         Provide the rewritten statement."
+    );
+    let text = ask(
+        api_key,
+        model,
+        &system_prompt(REVISE_SYSTEM_PROMPT, prompt_addition),
+        &user_message,
+        FIX_MAX_TOKENS,
+    )?;
+    let text = strip_fences(&text);
+    if text.is_empty() {
+        Err("the model returned no change".to_string())
     } else {
         Ok(text.to_string())
     }

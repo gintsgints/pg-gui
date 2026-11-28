@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, AppContext as _, Context, EntityInputHandler as _, Focusable as _,
+    App, AppContext as _, Context, Div, EntityInputHandler as _, Focusable as _,
     InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
     Window, div, px,
 };
@@ -24,13 +24,23 @@ use crate::{
     PrevDiagnostic, ToggleComment, ToggleFormatOnSave, ai, palette, snippets, statement,
 };
 
-/// A statement AI Complete is about to fix: its text, the error lines sent
-/// with it, and where it sat in the script it was taken from.
-struct StatementFix {
+/// What the model is asked to do to a statement.
+enum Ask {
+    /// Clear these language-server errors (one line each, as
+    /// `ai::problem` writes them).
+    Fix(Vec<String>),
+    /// Make the change the user described.
+    Change(String),
+}
+
+/// A statement AI Complete is about to rewrite: its text, what the model is
+/// asked to do with it, and where it sat in the script it was taken from.
+/// The range is empty at the cursor when the script holds no statement.
+struct StatementEdit {
     statement: String,
     script: String,
     range: std::ops::Range<usize>,
-    problems: Vec<String>,
+    ask: Ask,
 }
 
 impl PgGuiApp {
@@ -239,7 +249,7 @@ impl PgGuiApp {
         let prompt_addition = self.config.ai_prompt.clone();
 
         if let Some(fix) = self.statement_problems(cx) {
-            self.ai_fix(key, model, prompt_addition, fix, window, cx);
+            self.ai_suggest(key, model, prompt_addition, fix, window, cx);
             return;
         }
 
@@ -266,6 +276,7 @@ impl PgGuiApp {
             this.update_in(cx, |this, window, cx| {
                 this.ai_running = false;
                 match result {
+                    Ok(completion) if completion.is_empty() => this.prompt_ai_change(window, cx),
                     Ok(completion) => {
                         this.editor().update(cx, |state, cx| {
                             state.insert(completion, window, cx);
@@ -284,7 +295,7 @@ impl PgGuiApp {
     /// The statement under the cursor with the language server's errors in
     /// it, when it has any: the case where AI Complete fixes the statement
     /// instead of continuing it.
-    fn statement_problems(&self, cx: &Context<Self>) -> Option<StatementFix> {
+    fn statement_problems(&self, cx: &Context<Self>) -> Option<StatementEdit> {
         let state = self.editor().read(cx);
         let script = state.value().to_string();
         let range = statement::at(&script, state.cursor())?;
@@ -302,143 +313,172 @@ impl PgGuiApp {
         if problems.is_empty() {
             return None;
         }
-        Some(StatementFix {
+        Some(StatementEdit {
             statement: statement.to_string(),
             script,
             range,
-            problems,
+            ask: Ask::Fix(problems),
         })
     }
 
-    /// Ask the model to correct `fix.statement` and put the answer in its
-    /// place, as one edit cmd-z takes back. An answer that arrives after the
-    /// buffer changed is dropped rather than spliced into text it was not
+    /// The model had nothing to add at the cursor: ask the user what to
+    /// change instead, and rewrite the statement under the cursor (or write
+    /// one there, in a script without any) to match.
+    fn prompt_ai_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_status("AI had nothing to add — describe the change you want", cx);
+        Self::prompt_name(
+            "Ask AI",
+            String::new(),
+            window,
+            cx,
+            |this, instruction, window, cx| {
+                let Some(key) = ai::api_key(&this.config.ai_api_key) else {
+                    return;
+                };
+                let model = ai::model(&this.config.ai_model);
+                let prompt_addition = this.config.ai_prompt.clone();
+                let edit = {
+                    let state = this.editor().read(cx);
+                    let script = state.value().to_string();
+                    let cursor = state.cursor().min(script.len());
+                    let range = statement::at(&script, cursor).unwrap_or(cursor..cursor);
+                    StatementEdit {
+                        statement: script[range.clone()].to_string(),
+                        script,
+                        range,
+                        ask: Ask::Change(instruction.to_string()),
+                    }
+                };
+                this.ai_suggest(key, model, prompt_addition, edit, window, cx);
+            },
+        );
+    }
+
+    /// Ask the model to rewrite `edit.statement` as `edit.ask` says and
+    /// offer the answer as a suggestion. An answer that arrives after the
+    /// buffer changed is dropped rather than offered for text it was not
     /// written for.
-    fn ai_fix(
+    fn ai_suggest(
         &mut self,
         key: String,
         model: String,
         prompt_addition: String,
-        fix: StatementFix,
+        edit: StatementEdit,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.ai_running = true;
-        let count = fix.problems.len();
-        self.set_status(format!("AI fixing {count} error(s) in the statement…"), cx);
+        let status = match &edit.ask {
+            Ask::Fix(problems) => {
+                format!("AI fixing {} error(s) in the statement…", problems.len())
+            }
+            Ask::Change(_) => "AI changing the statement…".to_string(),
+        };
+        self.set_status(status, cx);
 
-        let StatementFix {
-            statement,
-            script,
-            range,
-            problems,
-        } = fix;
         cx.spawn_in(window, async move |this, cx| {
-            // The request borrows the statement and its errors; they come
-            // back with the answer for the suggestion dialog.
-            let (statement, problems, result) = cx
+            // The request borrows the edit; it comes back with the answer
+            // for the suggestion dialog.
+            let (edit, result) = cx
                 .background_spawn(async move {
-                    let result = ai::fix(&key, &model, &prompt_addition, &statement, &problems);
-                    (statement, problems, result)
+                    let result = match &edit.ask {
+                        Ask::Fix(problems) => {
+                            ai::fix(&key, &model, &prompt_addition, &edit.statement, problems)
+                        }
+                        Ask::Change(instruction) => {
+                            ai::revise(&key, &model, &prompt_addition, &edit.statement, instruction)
+                        }
+                    };
+                    (edit, result)
                 })
                 .await;
 
             this.update_in(cx, |this, window, cx| {
                 this.ai_running = false;
-                let fixed = match result {
-                    Ok(fixed) => fixed,
+                let revised = match result {
+                    Ok(revised) => revised,
                     Err(err) => {
                         this.set_status(format!("AI error: {err}"), cx);
                         return;
                     }
                 };
-                if this.editor().read(cx).value() != script {
+                if this.editor().read(cx).value() != edit.script {
                     this.set_status(
-                        "AI fix dropped — the script changed while it was running",
+                        "AI suggestion dropped — the script changed while it was running",
                         cx,
                     );
                     return;
                 }
-                if fixed == statement {
+                if revised == edit.statement {
                     this.set_status("AI suggested no change to the statement", cx);
                     return;
                 }
-                this.set_status("AI suggested a fix — Apply or Dismiss", cx);
-                Self::show_fix_suggestion(
-                    StatementFix {
-                        statement,
-                        script,
-                        range,
-                        problems,
-                    },
-                    fixed,
-                    window,
-                    cx,
-                );
+                this.set_status("AI suggested a change — Apply or Dismiss", cx);
+                Self::show_suggestion(edit, revised, window, cx);
             })
             .ok();
         })
         .detach();
     }
 
-    /// Offer `fixed` in place of `fix.statement`: a dialog listing the
-    /// errors over a line diff of the change. Apply (or Enter) replaces the
-    /// statement as one edit cmd-z takes back; Dismiss (or Escape) leaves the
-    /// buffer alone. Apply re-checks the buffer, since it is the user's
-    /// until they press it.
-    fn show_fix_suggestion(
-        fix: StatementFix,
-        fixed: String,
+    /// Offer `revised` in place of `edit.statement`: a dialog with what was
+    /// asked (the errors, or the user's request) over a line diff of the
+    /// change. Apply (or Enter) replaces the statement as one edit cmd-z
+    /// takes back; Dismiss (or Escape) leaves the buffer alone. Apply
+    /// re-checks the buffer, since it is the user's until they press it.
+    fn show_suggestion(
+        edit: StatementEdit,
+        revised: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if window.has_active_dialog(cx) {
             return;
         }
-        let diff = ai::line_diff(&fix.statement, &fixed);
-        let count = fix.problems.len();
-        let app = cx.weak_entity();
-        let apply = move |fix: &StatementFix, fixed: &str, window: &mut Window, cx: &mut App| {
-            app.update(cx, |this, cx| this.apply_fix(fix, fixed, window, cx))
-                .ok();
+        let diff = ai::line_diff(&edit.statement, &revised);
+        let title = match &edit.ask {
+            Ask::Fix(problems) => format!("AI fix — {} error(s)", problems.len()),
+            Ask::Change(_) => "AI change".to_string(),
         };
-        let (fix, fixed) = (Rc::new(fix), Rc::<str>::from(fixed));
+        let app = cx.weak_entity();
+        let apply =
+            move |edit: &StatementEdit, revised: &str, window: &mut Window, cx: &mut App| {
+                app.update(cx, |this, cx| {
+                    this.apply_suggestion(edit, revised, window, cx);
+                })
+                .ok();
+            };
+        let (edit, revised) = (Rc::new(edit), Rc::<str>::from(revised));
         window.open_dialog(cx, move |dialog, _, cx| {
-            let mut problems = v_flex().gap_0p5();
-            for problem in &fix.problems {
-                problems = problems.child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().danger)
-                        .child(problem.clone()),
-                );
+            let mut asked = v_flex().gap_0p5();
+            match &edit.ask {
+                Ask::Fix(problems) => {
+                    for problem in problems {
+                        asked = asked.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().danger)
+                                .child(problem.clone()),
+                        );
+                    }
+                }
+                Ask::Change(instruction) => {
+                    asked = asked.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(instruction.clone()),
+                    );
+                }
             }
-            let mut lines = v_flex()
-                .p_2()
-                .rounded_md()
-                .bg(cx.theme().muted)
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_xs();
-            for line in &diff {
-                let (marker, text, color) = match line {
-                    ai::DiffLine::Same(text) => (" ", text, cx.theme().foreground),
-                    ai::DiffLine::Removed(text) => ("-", text, cx.theme().danger),
-                    ai::DiffLine::Added(text) => ("+", text, cx.theme().success),
-                };
-                lines = lines.child(
-                    div()
-                        .text_color(color)
-                        .whitespace_nowrap()
-                        .child(format!("{marker} {text}")),
-                );
-            }
+            let lines = diff_view(&diff, cx);
             dialog
-                .title(format!("AI fix — {count} error(s)"))
+                .title(title.clone())
                 // Enter applies, Escape dismisses (the dialog's own binding).
                 .on_ok({
-                    let (fix, fixed, apply) = (fix.clone(), fixed.clone(), apply.clone());
+                    let (edit, revised, apply) = (edit.clone(), revised.clone(), apply.clone());
                     move |_, window, cx| {
-                        apply(&fix, &fixed, window, cx);
+                        apply(&edit, &revised, window, cx);
                         true
                     }
                 })
@@ -447,10 +487,10 @@ impl PgGuiApp {
                     v_flex()
                         .gap_3()
                         .pb_2()
-                        .child(problems)
+                        .child(asked)
                         .child(
                             div()
-                                .id("ai-fix-diff")
+                                .id("ai-suggestion-diff")
                                 .max_h(px(360.))
                                 .overflow_y_scroll()
                                 .overflow_x_scroll()
@@ -466,11 +506,11 @@ impl PgGuiApp {
                                     },
                                 ))
                                 .child(Button::new("apply").primary().label("Apply").on_click({
-                                    let (fix, fixed, apply) =
-                                        (fix.clone(), fixed.clone(), apply.clone());
+                                    let (edit, revised, apply) =
+                                        (edit.clone(), revised.clone(), apply.clone());
                                     move |_, window, cx| {
                                         window.close_dialog(cx);
-                                        apply(&fix, &fixed, window, cx);
+                                        apply(&edit, &revised, window, cx);
                                     }
                                 })),
                         ),
@@ -478,33 +518,33 @@ impl PgGuiApp {
         });
     }
 
-    /// Put an accepted fix in place of the statement it was made for, unless
-    /// the buffer moved on while the suggestion was on screen.
-    fn apply_fix(
+    /// Put an accepted suggestion in place of the statement it was made
+    /// for, unless the buffer moved on while it was on screen.
+    fn apply_suggestion(
         &mut self,
-        fix: &StatementFix,
-        fixed: &str,
+        edit: &StatementEdit,
+        revised: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let applied = self.editor().update(cx, |state, cx| {
-            if state.value() != fix.script {
+            if state.value() != edit.script {
                 return false;
             }
-            let utf16 = |end: usize| fix.script[..end].encode_utf16().count();
-            let target = utf16(fix.range.start)..utf16(fix.range.end);
-            state.replace_text_in_range(Some(target), fixed, window, cx);
+            let utf16 = |end: usize| edit.script[..end].encode_utf16().count();
+            let target = utf16(edit.range.start)..utf16(edit.range.end);
+            state.replace_text_in_range(Some(target), revised, window, cx);
             let position = state
                 .text()
-                .offset_to_position(fix.range.start + fixed.len());
+                .offset_to_position(edit.range.start + revised.len());
             state.set_cursor_position(position, window, cx);
             state.focus(window, cx);
             true
         });
         let status = if applied {
-            "AI fix applied — cmd-z to undo"
+            "AI change applied — cmd-z to undo"
         } else {
-            "AI fix not applied — the script changed since it was suggested"
+            "AI change not applied — the script changed since it was suggested"
         };
         self.set_status(status, cx);
     }
@@ -673,4 +713,29 @@ impl PgGuiApp {
         };
         self.set_status(status, cx);
     }
+}
+
+/// A line diff as the suggestion dialog draws it: monospace, `-` lines red,
+/// `+` lines green.
+fn diff_view(diff: &[ai::DiffLine], cx: &App) -> Div {
+    let mut lines = v_flex()
+        .p_2()
+        .rounded_md()
+        .bg(cx.theme().muted)
+        .font_family(cx.theme().mono_font_family.clone())
+        .text_xs();
+    for line in diff {
+        let (marker, text, color) = match line {
+            ai::DiffLine::Same(text) => (" ", text, cx.theme().foreground),
+            ai::DiffLine::Removed(text) => ("-", text, cx.theme().danger),
+            ai::DiffLine::Added(text) => ("+", text, cx.theme().success),
+        };
+        lines = lines.child(
+            div()
+                .text_color(color)
+                .whitespace_nowrap()
+                .child(format!("{marker} {text}")),
+        );
+    }
+    lines
 }

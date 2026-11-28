@@ -292,7 +292,7 @@ impl PgGuiApp {
     /// The files panel's one-field name dialog: `title` names both the
     /// dialog and its primary button, `initial` starts selected so typing
     /// replaces it, and `apply` gets the trimmed, non-empty name.
-    fn prompt_name(
+    pub(in crate::app) fn prompt_name(
         title: &'static str,
         initial: String,
         window: &mut Window,
