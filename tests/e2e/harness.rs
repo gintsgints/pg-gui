@@ -54,7 +54,7 @@ const LOG_FILTER: &str = "warn,pg_gui::lsp=debug";
 /// GUI tests share one screen, one keyboard focus and one menu bar, so they
 /// must never overlap; every [`App`] holds this for its whole life.
 static SCREEN: Mutex<()> = Mutex::new(());
-/// Held by every [`Schema`] for its whole life, so only one scratch schema
+/// Held by every [`Schema`] (and [`Databases`]) for its whole life, so only one scratch schema
 /// exists at a time. A second one would be listed in the database panel
 /// too, and could sort ahead of the running scenario's (`_e2e_1_10` before
 /// `_e2e_1_4`) and take the first row it addresses. Taken before
@@ -332,6 +332,142 @@ impl Drop for Schema {
     }
 }
 
+/// Scratch databases, for the scenarios that compare two of them (a schema
+/// cannot differ from itself). Created on the server [`database_url`] names
+/// with names `_e2e_<pid>_<n>`, and dropped `WITH (FORCE)` on drop, pass or
+/// fail, so the server is left as it was.
+///
+/// Needs `CREATEDB` (the docker `pgui` user is a superuser); a role without
+/// it skips the scenario with a message rather than failing it. Holds the
+/// same [`DATABASE`] lock as [`Schema`], so the two never coexist.
+pub struct Databases {
+    admin: postgres::Client,
+    /// `(name, connection string)` of each database.
+    created: Vec<(String, String)>,
+    _database: MutexGuard<'static, ()>,
+}
+
+impl Databases {
+    /// Create `count` empty databases, or return `None` (after saying so)
+    /// when [`DATABASE_ENV`] is unset or the role may not create databases.
+    pub fn create(test: &str, count: usize) -> Option<Self> {
+        let url = require_database(test)?;
+        let database = DATABASE.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap_or_else(|err| {
+            panic!(
+                "{DATABASE_ENV} is set but the database is unreachable: {err}\n\
+                 hint: start the project database with `docker compose up -d`"
+            )
+        });
+        let allowed: bool = admin
+            .query_one(
+                "select rolcreatedb or rolsuper from pg_roles where rolname = current_user",
+                &[],
+            )
+            .is_ok_and(|row| row.get(0));
+        if !allowed {
+            eprintln!("e2e: {test} skipped; its role may not create databases");
+            return None;
+        }
+        let leftovers: Vec<String> = admin
+            .query(
+                "select datname::text from pg_database where datname like '\\_e2e\\_%'",
+                &[],
+            )
+            .unwrap_or_else(|err| panic!("e2e database: {err}"))
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        for name in leftovers {
+            eprintln!("e2e: dropping leftover database {name}");
+            let _ =
+                admin.batch_execute(&format!("drop database if exists \"{name}\" with (force)"));
+        }
+        let mut created = Self {
+            admin,
+            created: Vec::new(),
+            _database: database,
+        };
+        for _ in 0..count {
+            let name = format!(
+                "_e2e_{}_{}",
+                std::process::id(),
+                LAUNCHES.fetch_add(1, Ordering::Relaxed)
+            );
+            created
+                .admin
+                .batch_execute(&format!("create database \"{name}\""))
+                .unwrap_or_else(|err| panic!("e2e database: create {name}: {err}"));
+            let url = with_database(&url, &name);
+            created.created.push((name, url));
+        }
+        Some(created)
+    }
+
+    /// The connection string of database `ix`.
+    pub fn url(&self, ix: usize) -> &str {
+        &self.created[ix].1
+    }
+
+    /// Run `sql` (one or more statements) in database `ix`, panicking on
+    /// failure.
+    pub fn execute(&self, ix: usize, sql: &str) {
+        self.connect(ix)
+            .batch_execute(sql)
+            .unwrap_or_else(|err| panic!("e2e database: {err}\nsql: {sql}"));
+    }
+
+    /// Whether `relation` (`schema.name`) exists in database `ix`.
+    pub fn relation_exists(&self, ix: usize, relation: &str) -> bool {
+        self.connect(ix)
+            .query_one("select to_regclass($1) is not null", &[&relation])
+            .is_ok_and(|row| row.get(0))
+    }
+
+    /// Whether `table` (`schema.name`) of database `ix` has `column`.
+    pub fn column_exists(&self, ix: usize, table: &str, column: &str) -> bool {
+        self.connect(ix)
+            .query_one(
+                "select exists (select 1 from pg_attribute \
+                 where attrelid = to_regclass($1) and attname = $2 and not attisdropped)",
+                &[&table, &column],
+            )
+            .is_ok_and(|row| row.get(0))
+    }
+
+    fn connect(&self, ix: usize) -> postgres::Client {
+        postgres::Client::connect(self.url(ix), postgres::NoTls)
+            .unwrap_or_else(|err| panic!("e2e database {}: {err}", self.created[ix].0))
+    }
+}
+
+impl Drop for Databases {
+    fn drop(&mut self) {
+        for (name, _) in &self.created {
+            let sql = format!("drop database if exists \"{name}\" with (force)");
+            if let Err(err) = self.admin.batch_execute(&sql) {
+                eprintln!("e2e: could not drop database {name}: {err}");
+            }
+        }
+    }
+}
+
+/// `url` pointed at database `name` instead: the path of a `postgres://`
+/// URL, or a `dbname` appended to a key/value connection string.
+fn with_database(url: &str, name: &str) -> String {
+    let Some(scheme_end) = url.find("://").map(|ix| ix + 3) else {
+        return format!("{url} dbname={name}");
+    };
+    let (base, query) = match url.find('?') {
+        Some(ix) => url.split_at(ix),
+        None => (url, ""),
+    };
+    let authority_end = base[scheme_end..]
+        .find('/')
+        .map_or(base.len(), |ix| scheme_end + ix);
+    format!("{}/{name}{query}", &base[..authority_end])
+}
+
 /// A unique, empty scratch directory for one launch.
 fn scratch_dir() -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -417,6 +553,16 @@ impl Key {
 pub enum Button {
     Left,
     Right,
+}
+
+/// A run of text [`App::text_runs`] recognised: what it reads and its box,
+/// in points from the main window's top-left corner.
+pub struct TextRun {
+    pub text: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
 }
 
 /// A launched pg-gui. Killed on drop; when dropped during a failing test it
@@ -998,21 +1144,37 @@ impl App {
         ));
     }
 
-    /// The status bar's text, read off a capture of the window with the
-    /// Vision framework's text recognition (from JXA, so no extra crates):
-    /// the status bar is drawn by GPUI and has no other way out. The whole
-    /// window is recognised and the runs whose box sits within
-    /// [`STATUS_BAR_HEIGHT`] of its bottom edge are kept, left to right,
+    /// The status bar's text: the [`App::text_runs`] whose box sits within
+    /// [`STATUS_BAR_HEIGHT`] of the window's bottom edge, left to right,
     /// joined by single spaces — recognising the thin strip alone loses
     /// whole runs of it. OCR is good but not exact (`AI` reads as `Al`, a
     /// `·` as `•` or `-`), so callers match on distinctive words.
     pub fn status_bar_text(&self) -> String {
         let (_, _, _, height) = self.window_frame();
-        let shot = self.dir.join("status-bar.png");
+        let mut runs: Vec<TextRun> = self
+            .text_runs()
+            .into_iter()
+            .filter(|run| height - (run.y + run.height / 2.) <= STATUS_BAR_HEIGHT)
+            .collect();
+        runs.sort_by(|a, b| a.x.total_cmp(&b.x));
+        runs.iter()
+            .map(|run| run.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Every run of text in the main window, read off a capture of it with
+    /// the Vision framework's text recognition (from JXA, so no extra
+    /// crates): GPUI draws the window itself and publishes nothing of its
+    /// contents, so a dialog's labels have no other way out. Boxes are in
+    /// points from the window's top-left corner.
+    pub fn text_runs(&self) -> Vec<TextRun> {
+        let (_, _, width, height) = self.window_frame();
+        let shot = self.dir.join("text-runs.png");
         assert!(self.screenshot(&shot), "capture the window");
         let path = shot.to_str().expect("utf-8 temp path");
-        // Vision's boxes are normalised, origin at the bottom left.
-        let band = STATUS_BAR_HEIGHT / height;
+        // Vision's boxes are normalised, origin at the bottom left; one
+        // tab-separated run per line.
         let text = run_osascript(
             &["-l", "JavaScript", "-"],
             &format!(
@@ -1027,16 +1189,51 @@ impl App {
                  for (let i = 0; i < results.count; i++) {{\n\
                      const observation = results.objectAtIndex(i);\n\
                      const box = observation.boundingBox;\n\
-                     if (box.origin.y + box.size.height / 2 > {band}) continue;\n\
-                     found.push([box.origin.x,\n\
-                         observation.topCandidates(1).objectAtIndex(0).string.js]);\n\
+                     const text = observation.topCandidates(1).objectAtIndex(0).string.js;\n\
+                     found.push([box.origin.x, box.origin.y, box.size.width,\n\
+                         box.size.height, text.replace(/[\\t\\n]/g, ' ')].join('\\t'));\n\
                  }}\n\
-                 found.sort((a, b) => a[0] - b[0]).map(f => f[1]).join(' ');"
+                 found.join('\\n');"
             ),
         )
         .unwrap_or_else(|err| panic!("{err}"));
         let _ = std::fs::remove_file(&shot);
-        text
+        text.lines()
+            .filter_map(|line| {
+                let mut parts = line.splitn(5, '\t');
+                let mut number = || parts.next()?.trim().parse::<f64>().ok();
+                let (x, y, w, h) = (number()?, number()?, number()?, number()?);
+                Some(TextRun {
+                    text: parts.next()?.trim().to_string(),
+                    x: x * width,
+                    y: (1. - y - h) * height,
+                    width: w * width,
+                    height: h * height,
+                })
+            })
+            .collect()
+    }
+
+    /// The middle of the first run of text in the window that `matches`,
+    /// in points from its top-left corner.
+    pub fn find_text(&self, matches: impl Fn(&str) -> bool) -> Option<(f64, f64)> {
+        self.text_runs()
+            .into_iter()
+            .find(|run| matches(&run.text))
+            .map(|run| (run.x + run.width / 2., run.y + run.height / 2.))
+    }
+
+    /// Click the middle of the first run of text that `matches` — a dialog's
+    /// button, checkbox or radio label, which GPUI gives no other address.
+    /// Panics, listing what was recognised, when nothing matches.
+    pub fn click_text(&mut self, what: &str, matches: impl Fn(&str) -> bool) {
+        let runs = self.text_runs();
+        let Some(run) = runs.iter().find(|run| matches(&run.text)) else {
+            let seen: Vec<&str> = runs.iter().map(|run| run.text.as_str()).collect();
+            panic!("no text in the window matches {what}; recognised: {seen:?}");
+        };
+        let (x, y) = (run.x + run.width / 2., run.y + run.height / 2.);
+        self.click_at(Button::Left, x, y);
     }
 
     /// Brightness (0 = black, 1 = white) of the pixel drawn at `(x, y)`
@@ -1582,4 +1779,33 @@ fn list(output: &str) -> Vec<String> {
 /// Quote `text` as an `AppleScript` string literal.
 fn applescript_string(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Whether recognised `text` reads as `word`: one of its whitespace-separated
+/// words is `word`, or — for a word of four letters or more — differs from
+/// it by a single letter. Text recognition is close but not exact, and what
+/// is drawn next to a label changes what it returns: a checked box and its
+/// `public` label came back as `e pubic` over an editor full of text.
+pub fn reads_as(text: &str, word: &str) -> bool {
+    let tolerance = usize::from(word.chars().count() >= 4);
+    text.split_whitespace()
+        .any(|token| edit_distance(token, word) <= tolerance)
+}
+
+/// Levenshtein distance between `a` and `b`, by character.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = (above + 1)
+                .min(row[j] + 1)
+                .min(diagonal + usize::from(ca != *cb));
+            diagonal = above;
+        }
+    }
+    row[b.len()]
 }

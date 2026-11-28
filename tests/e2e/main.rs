@@ -14,7 +14,8 @@
 //! `files_panel`, `format` and `palette` need no database, nor do all but the last of
 //! `snippets`, `results`' failed-run log scenario, the snippet one of
 //! `completion`, the first four of `status_bar` and all but the last of
-//! `editor_syntax`'s. The rest of `completion`, `query`, `db_viewer`,
+//! `editor_syntax`'s, and the first of `compare`. The rest of `compare` and
+//! `completion`, `query`, `db_viewer`,
 //! `debugger`, `definitions`, `explain`, `export`, `hover`, `transactions`
 //! and the rest of `snippets`, `results`, `status_bar` and `editor_syntax`
 //! run only when
@@ -29,6 +30,7 @@
 
 mod harness;
 
+mod compare;
 mod completion;
 mod connections;
 mod db_viewer;

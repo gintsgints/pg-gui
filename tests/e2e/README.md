@@ -404,6 +404,24 @@ at least once. The first four need no database.
 | `shows_run_progress_and_summary` | cmd-a, cmd-enter over three statements: `Running selection` with a `statement n/3` counter that climbs, then `selection: 3 statement(s) executed …`. |
 | `shows_script_batch_progress_and_summary` | Two picked scripts run from Connection ▸ Run Selected Scripts: `Running 2 script(s)` naming `alpha.sql`, then `beta.sql`, with a file's own `n/2` counter, then `2 script(s): 3 statement(s) executed …`. |
 
+### `compare`: Compare Schemas (needs a database)
+
+A schema cannot differ from itself, so each scenario but the first creates two
+scratch databases (`harness::Databases`): a source and a target. The target is
+the active connection, saved as `e2e-target`, with the source beside it as
+`e2e-source`. Both hold only `public` and the schema `s` the scenario builds,
+so the dialog's schema list is known. The side panels are hidden, so the only
+schema names on screen are the dialog's. The dialog is driven by its labels
+(`App::click_text`), and the generated script is read back from
+`config.json`, which holds every tab's text.
+
+| Test | What it checks |
+|---|---|
+| `compare_needs_a_second_saved_connection` | Needs no database. Connection ▸ Compare Schemas… is in the menu. With no other saved connection, the menu item and the `:compare schemas` palette command both explain in the status bar that a second saved connection is needed, and no tab opens. |
+| `compare_creates_what_the_target_lacks_and_converges` | The source has a table, a foreign key, an index, a view, a function, a comment and an extra column. The Additive script names both sides and the mode, creates each of those objects, adds the table before its key and the view after its table. Run with cmd-a, cmd-enter, it gives the target those objects, after which a second comparison reads `No changes to apply`. |
+| `additive_lists_target_extras_and_full_drops_them` | The target has a table and a column the source lacks. Additive lists both as extra in the target and drops nothing. Picking Full in the dialog drops them, the column marked `DESTRUCTIVE`, and running that script removes them from the target. |
+| `unticked_schemas_are_left_out` | Unticking `public` in the dialog leaves its table out of the script while `s` is still compared. |
+
 ### `transactions`: autocommit, Commit and Rollback (needs a database)
 
 Each scenario runs `insert into <schema>.t values (1);` from the editor and
@@ -423,8 +441,8 @@ on with Session ▸ Toggle Autocommit, and the change is confirmed through
 
 ## Database-backed scenarios
 
-The `completion` (but its snippet one), `query`, `db_viewer`, `debugger`, `definitions`, `explain`, `export`, `hover` and `transactions` scenarios, all of `results` but the failed-run log one, and the last `editor_syntax` and `snippets` ones need a running PostgreSQL. The harness never starts
-or provisions one; it uses a database that already exists. Choose it with
+The `compare` (but its first one), `completion` (but its snippet one), `query`, `db_viewer`, `debugger`, `definitions`, `explain`, `export`, `hover` and `transactions` scenarios, all of `results` but the failed-run log one, and the last `editor_syntax` and `snippets` ones need a running PostgreSQL. The harness never starts
+a server; it uses one that is already running. Choose it with
 `PG_GUI_E2E_DATABASE`:
 
 | Value | Database |
@@ -457,6 +475,14 @@ output cannot be read from outside the window.
 database, saved under the name `e2e`, with one tab holding `script`. The
 database panel is shown and pinned to `DB_PANEL_WIDTH`, and the files panel is
 hidden.
+
+The `compare` scenarios need two databases, so they use `harness::Databases`
+instead of a schema. It creates `_e2e_<pid>_<n>` databases on the same server
+and drops them `WITH (FORCE)` when the scenario ends, pass or fail, after first
+dropping any an interrupted earlier run left behind. That needs a role that may
+create databases (the docker `pgui` user is a superuser); with any other role
+those scenarios print a "skipped" line and pass. It takes the same lock as
+`Schema`, so the two never coexist.
 
 ## Isolation
 
@@ -508,8 +534,13 @@ traffic-light buttons. The tab bar, editor, status bar and results grid
   wait on it with `wait_for_config`.
 - **Pixels.** `brightness_at` reads one pixel of a window capture, which is
   how the theme scenario sees the colours GPUI painted.
-- **Text on screen.** `status_bar_text` runs macOS's own text recognition
-  (Vision) over a window capture, which is how the status bar is read.
+- **Text on screen.** `text_runs` runs macOS's own text recognition
+  (Vision) over a window capture. That is how the status bar is read
+  (`status_bar_text`), and how a dialog's labels are found and clicked
+  (`find_text`, `click_text`). Recognition is close but not exact, and what
+  is drawn beside a label changes it (a checked box and `public` once read
+  as `e pubic`), so labels are matched with `reads_as`, which allows one
+  wrong letter in a word of four or more.
 - **The file system.** The files-panel scenarios check the working folder
   itself: what was created, renamed or deleted.
 
