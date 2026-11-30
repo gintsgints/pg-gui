@@ -4,7 +4,7 @@
 
 use std::fmt::Write as _;
 
-use super::layout::{self, Edge, Metrics, Rect};
+use super::layout::{self, Edge, Metrics, Rect, Tag};
 use super::{DataModel, Table};
 
 const BACKGROUND: &str = "#ffffff";
@@ -18,10 +18,19 @@ const MUTED: &str = "#6b7280";
 const KEY: &str = "#2f6fd6";
 const LINE: &str = "#7b8491";
 
-/// `model` drawn with its tables at `boxes` and its keys along `edges`.
+/// `model` drawn with its tables at `boxes`, its keys along `edges`, and
+/// its link-only tables as `tags`.
 #[must_use]
-pub fn svg(model: &DataModel, boxes: &[Rect], edges: &[Edge], metrics: &Metrics) -> String {
-    let area = layout::extent(boxes, metrics.padding);
+pub fn svg(
+    model: &DataModel,
+    boxes: &[Rect],
+    edges: &[Edge],
+    tags: &[Tag],
+    metrics: &Metrics,
+) -> String {
+    let mut covered = boxes.to_vec();
+    covered.extend(tags.iter().map(|tag| tag.rect));
+    let area = layout::extent(&covered, metrics.padding);
     // Every coordinate is shifted so the area starts at the origin.
     let (dx, dy) = (-area.x, -area.y);
     let at = |(x, y): (f32, f32)| format!("{:.1} {:.1}", x + dx, y + dy);
@@ -44,7 +53,7 @@ pub fn svg(model: &DataModel, boxes: &[Rect], edges: &[Edge], metrics: &Metrics)
     out.push_str("  <g fill=\"none\" stroke=\"");
     out.push_str(LINE);
     out.push_str("\" stroke-width=\"1.5\">\n");
-    for edge in edges {
+    for edge in edges.iter().chain(tags.iter().map(|tag| &tag.edge)) {
         let (a, b) = edge.controls();
         let _ = writeln!(
             out,
@@ -62,6 +71,26 @@ pub fn svg(model: &DataModel, boxes: &[Rect], edges: &[Edge], metrics: &Metrics)
 
     for (ix, (table, rect)) in model.tables.iter().zip(boxes).enumerate() {
         write_table(&mut out, model, table, *rect, ix == 0, (dx, dy), metrics);
+    }
+    for tag in tags {
+        let r = tag.rect;
+        let _ = writeln!(
+            out,
+            "  <rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{w:.1}\" height=\"{h:.1}\" rx=\"4\" \
+             fill=\"{BOX_FILL}\" stroke=\"{MUTED}\" stroke-dasharray=\"4 3\"/>",
+            x = r.x + dx,
+            y = r.y + dy,
+            w = r.w,
+            h = r.h,
+        );
+        let _ = writeln!(
+            out,
+            "  <text x=\"{x:.1}\" y=\"{y:.1}\" dominant-baseline=\"central\" \
+             text-anchor=\"middle\" fill=\"{MUTED}\">{label}</text>",
+            x = r.x + dx + r.w / 2.,
+            y = r.y + dy + r.h / 2.,
+            label = escape(&tag.label),
+        );
     }
     out.push_str("</svg>\n");
     out
@@ -191,6 +220,7 @@ mod tests {
             primary,
         };
         DataModel {
+            links: Vec::new(),
             tables: vec![
                 Table {
                     oid: 2,
@@ -220,7 +250,7 @@ mod tests {
     fn svg_draws_every_table_column_and_line() {
         let model = model();
         let layout = layout(&model, &METRICS);
-        let text = svg(&model, &layout.boxes, &layout.edges, &METRICS);
+        let text = svg(&model, &layout.boxes, &layout.edges, &[], &METRICS);
         assert!(text.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\""));
         assert!(text.ends_with("</svg>\n"));
         assert!(text.contains(">orders</text>"));
@@ -234,6 +264,25 @@ mod tests {
     }
 
     #[test]
+    fn svg_draws_link_only_tables_as_dashed_tags() {
+        let mut model = model();
+        // Make customers link-only.
+        let customers = model.tables.remove(1);
+        model.links.push(super::super::LinkTable {
+            oid: customers.oid,
+            schema: customers.schema,
+            name: "customers".into(),
+        });
+        let layout = layout(&model, &METRICS);
+        let tags = layout::tags(&model, &layout.boxes, &METRICS);
+        let text = svg(&model, &layout.boxes, &layout.edges, &tags, &METRICS);
+        assert!(text.contains("stroke-dasharray"));
+        assert!(text.contains(">customers</text>"));
+        assert_eq!(text.matches(" C ").count(), 1);
+        assert!(!text.contains("=\"-"), "{text}");
+    }
+
+    #[test]
     fn svg_starts_at_the_origin_whatever_the_boxes_moved_to() {
         let model = model();
         let mut boxes = layout(&model, &METRICS).boxes;
@@ -242,7 +291,7 @@ mod tests {
             b.y -= 300.;
         }
         let edges = layout::edges(&model, &boxes, &METRICS);
-        let text = svg(&model, &boxes, &edges, &METRICS);
+        let text = svg(&model, &boxes, &edges, &[], &METRICS);
         assert!(!text.contains("=\"-"), "{text}");
         assert!(!text.contains(" -"), "{text}");
     }

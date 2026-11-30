@@ -19,7 +19,7 @@ use gpui::{
 };
 use gpui_component::{ActiveTheme as _, Sizable as _, button::Button, h_flex, v_flex};
 
-use crate::app::data_model::{Diagram, Drag, Hit};
+use crate::app::data_model::{Click, Diagram, Drag, Hit};
 use crate::app::{BottomView, PgGuiApp};
 use crate::data_model::layout::{Edge, Rect, Viewport};
 use crate::data_model::{Table, mermaid};
@@ -74,7 +74,8 @@ impl PgGuiApp {
                     .border_color(cx.theme().border)
                     .rounded(cx.theme().radius)
                     .child(Self::render_diagram_canvas(&diagram, cx))
-                    .children(Self::render_table_boxes(&diagram, cx)),
+                    .children(Self::render_table_boxes(&diagram, cx))
+                    .children(Self::render_tags(&diagram, cx)),
             )
             .child(self.render_model_footer(Some(&diagram), cx))
             .into_any_element()
@@ -96,15 +97,51 @@ impl PgGuiApp {
             },
             move |bounds, hitbox, window, _| {
                 let viewport = paint.view.borrow().viewport;
-                for edge in &paint.view.borrow().edges {
+                let view = paint.view.borrow();
+                let tag_edges = view.tags.iter().map(|tag| &tag.edge);
+                for edge in view.edges.iter().chain(tag_edges) {
                     paint_edge(edge, viewport, bounds.origin, line, window);
                 }
+                drop(view);
                 set_cursor(&paint, &hitbox, bounds.origin, window);
                 listen(&paint, &hitbox, bounds.origin, &app, window);
             },
         )
         .absolute()
         .size_full()
+    }
+
+    /// The link-only tables' tags: a dashed pill with the table's name,
+    /// placed and scaled like the boxes.
+    fn render_tags(diagram: &Diagram, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let theme = cx.theme();
+        let view = diagram.view.borrow();
+        let zoom = view.viewport.zoom;
+        view.tags
+            .iter()
+            .map(|tag| {
+                let (x, y) = view.viewport.to_screen((tag.rect.x, tag.rect.y));
+                h_flex()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(tag.rect.w * zoom))
+                    .h(px(tag.rect.h * zoom))
+                    .justify_center()
+                    .items_center()
+                    .overflow_hidden()
+                    .rounded(theme.radius)
+                    .border_1()
+                    .border_dashed()
+                    .border_color(theme.muted_foreground)
+                    .bg(theme.background)
+                    .font_family(theme.mono_font_family.clone())
+                    .text_size(theme.mono_font_size * zoom)
+                    .text_color(theme.muted_foreground)
+                    .child(tag.label.clone())
+                    .into_any_element()
+            })
+            .collect()
     }
 
     /// A box per table, placed and scaled by the viewport.
@@ -335,14 +372,18 @@ fn relative(position: Point<Pixels>, origin: Point<Pixels>) -> (f32, f32) {
     (f32::from(at.x), f32::from(at.y))
 }
 
-/// A grabbing hand while dragging, a pointer over a header (which opens the
-/// table, or on its "+N" adds its neighbours), an open hand elsewhere.
+/// A grabbing hand while dragging, a pointer over a header or a tag (which
+/// open the table, or on a header's "+N" add its neighbours), an open hand
+/// elsewhere.
 fn set_cursor(diagram: &Diagram, hitbox: &Hitbox, origin: Point<Pixels>, window: &mut Window) {
     let style = if diagram.view.borrow().drag.is_some() {
         CursorStyle::ClosedHand
     } else if diagram
         .table_at(relative(window.mouse_position(), origin))
         .is_some_and(|(_, hit)| hit != Hit::Body)
+        || diagram
+            .tag_at(relative(window.mouse_position(), origin))
+            .is_some()
     {
         CursorStyle::PointingHand
     } else {
@@ -390,22 +431,25 @@ fn listen(
                 return;
             }
             let dragging = matches!(diagram.view.borrow().drag, Some(Drag::Table { .. }));
-            if let Some((ix, hit)) = diagram.release() {
-                let table = &diagram.model.tables[ix];
-                let (schema, name) = (table.schema.clone(), table.name.clone());
+            let opened = match diagram.release() {
+                Some(Click::Table(ix, Hit::Expand)) => {
+                    app.update(cx, |this, cx| this.expand_diagram(&diagram, ix, cx))
+                        .ok();
+                    return;
+                }
+                Some(Click::Table(ix, _)) => {
+                    let table = &diagram.model.tables[ix];
+                    Some((table.schema.clone(), table.name.clone()))
+                }
+                Some(Click::Link(oid)) => diagram
+                    .model
+                    .link(oid)
+                    .map(|link| (link.schema.clone(), link.name.clone())),
+                None => None,
+            };
+            if let Some((schema, name)) = opened {
                 app.update(cx, |this, cx| {
-                    if hit == Hit::Expand {
-                        this.expand_diagram(&diagram, ix, cx);
-                    } else {
-                        this.open_object(
-                            NodeKind::TableDefinition,
-                            &schema,
-                            &name,
-                            &name,
-                            window,
-                            cx,
-                        );
-                    }
+                    this.open_object(NodeKind::TableDefinition, &schema, &name, &name, window, cx);
                 })
                 .ok();
             } else if dragging {

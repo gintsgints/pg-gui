@@ -23,7 +23,7 @@ use gpui_component::{
 };
 
 use crate::app::{BottomView, PgGuiApp};
-use crate::data_model::layout::{self, Edge, Metrics, Rect, Viewport};
+use crate::data_model::layout::{self, Edge, Metrics, Rect, Tag, Viewport};
 use crate::data_model::{self, DataModel, Direction, Graph};
 use crate::{db, db_tree};
 
@@ -69,8 +69,10 @@ pub(in crate::app) struct Diagram {
 pub(in crate::app) struct DiagramView {
     /// One per table, in diagram coordinates; starts as the layout's.
     pub(in crate::app) boxes: Vec<Rect>,
-    /// Re-derived from `boxes` whenever one moves.
+    /// Re-derived from `boxes` whenever one moves, like `tags`.
     pub(in crate::app) edges: Vec<Edge>,
+    /// The link-only tables' tags beside the boxes that use them.
+    pub(in crate::app) tags: Vec<Tag>,
     pub(in crate::app) viewport: Viewport,
     /// The pane's bounds in the window, as last drawn — what pointer
     /// positions are made relative to, and what Fit and the zoom buttons
@@ -84,8 +86,14 @@ pub(in crate::app) struct DiagramView {
 /// A left-button press in progress on the pane.
 #[derive(Clone, Copy)]
 pub(in crate::app) enum Drag {
-    /// On the background: moves the viewport.
-    Pan { start: (f32, f32), pan: (f32, f32) },
+    /// On the background or a tag: moves the viewport. A press on a tag
+    /// (`tag`, its index) that never moved is a click, which opens the
+    /// link-only table's definition.
+    Pan {
+        start: (f32, f32),
+        pan: (f32, f32),
+        tag: Option<usize>,
+    },
     /// On a table: moves its box. A press on the header that never moved is
     /// a click, which opens the table's definition or, on its "+N", adds
     /// its undrawn neighbours.
@@ -96,6 +104,15 @@ pub(in crate::app) enum Drag {
         origin: (f32, f32),
         moved: bool,
     },
+}
+
+/// What a press that never moved clicked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) enum Click {
+    /// Table `ix`'s header (or its "+N", `Hit::Expand`).
+    Table(usize, Hit),
+    /// The tag of link-only table `oid`.
+    Link(u32),
 }
 
 /// Which part of a table's box the pointer is on.
@@ -137,7 +154,12 @@ impl Diagram {
         viewport: Viewport,
         fit_pending: bool,
     ) -> Self {
-        let drawn: HashSet<u32> = model.tables.iter().map(|t| t.oid).collect();
+        let drawn: HashSet<u32> = model
+            .tables
+            .iter()
+            .map(|t| t.oid)
+            .chain(model.links.iter().map(|l| l.oid))
+            .collect();
         let undrawn = model
             .tables
             .iter()
@@ -150,6 +172,7 @@ impl Diagram {
             })
             .collect();
         let edges = layout::edges(&model, &boxes, &metrics);
+        let tags = layout::tags(&model, &boxes, &metrics);
         Self {
             label,
             conn,
@@ -160,6 +183,7 @@ impl Diagram {
             view: Rc::new(RefCell::new(DiagramView {
                 boxes,
                 edges,
+                tags,
                 viewport,
                 pane: Bounds::default(),
                 fit_pending,
@@ -244,9 +268,20 @@ impl Diagram {
             + self.metrics.padding
     }
 
+    /// The tag under the pane point `at`.
+    pub(in crate::app) fn tag_at(&self, at: (f32, f32)) -> Option<usize> {
+        let view = self.view.borrow();
+        let (x, y) = view.viewport.to_diagram(at);
+        view.tags.iter().position(|tag| {
+            let r = tag.rect;
+            x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h
+        })
+    }
+
     /// A left-button press at the pane point `at`.
     pub(in crate::app) fn press(&self, at: (f32, f32)) {
         let hit = self.table_at(at);
+        let tag = hit.is_none().then(|| self.tag_at(at)).flatten();
         let mut view = self.view.borrow_mut();
         view.drag = Some(match hit {
             Some((ix, hit)) => Drag::Table {
@@ -259,6 +294,7 @@ impl Diagram {
             None => Drag::Pan {
                 start: at,
                 pan: view.viewport.pan,
+                tag,
             },
         });
     }
@@ -271,7 +307,7 @@ impl Diagram {
             return false;
         };
         match drag {
-            Drag::Pan { start, pan } => {
+            Drag::Pan { start, pan, .. } => {
                 view.viewport.pan = (pan.0 + at.0 - start.0, pan.1 + at.1 - start.1);
             }
             Drag::Table {
@@ -289,6 +325,7 @@ impl Diagram {
                 view.boxes[ix].x = origin.0 + dx / zoom;
                 view.boxes[ix].y = origin.1 + dy / zoom;
                 view.edges = layout::edges(&self.model, &view.boxes, &self.metrics);
+                view.tags = layout::tags(&self.model, &view.boxes, &self.metrics);
                 view.drag = Some(Drag::Table {
                     ix,
                     hit,
@@ -301,16 +338,27 @@ impl Diagram {
         true
     }
 
-    /// The button came up: the table whose header (or "+N") was clicked,
-    /// if it was a click rather than a drag.
-    pub(in crate::app) fn release(&self) -> Option<(usize, Hit)> {
-        match self.view.borrow_mut().drag.take()? {
+    /// The button came up: what was clicked, if it was a click rather than
+    /// a drag.
+    pub(in crate::app) fn release(&self) -> Option<Click> {
+        let mut view = self.view.borrow_mut();
+        match view.drag.take()? {
             Drag::Table {
                 ix,
                 hit: hit @ (Hit::Header | Hit::Expand),
                 moved: false,
                 ..
-            } => Some((ix, hit)),
+            } => Some(Click::Table(ix, hit)),
+            Drag::Pan {
+                pan,
+                tag: Some(tag),
+                ..
+            } => {
+                let now = view.viewport.pan;
+                let still =
+                    (now.0 - pan.0).abs() <= CLICK_SLOP && (now.1 - pan.1).abs() <= CLICK_SLOP;
+                still.then(|| Click::Link(view.tags[tag].oid))
+            }
             _ => None,
         }
     }
@@ -338,6 +386,7 @@ impl Diagram {
     pub(in crate::app) fn reset_layout(&self) {
         let layout = layout::layout(&self.model, &self.metrics);
         let mut view = self.view.borrow_mut();
+        view.tags = layout::tags(&self.model, &layout.boxes, &self.metrics);
         view.boxes = layout.boxes;
         view.edges = layout.edges;
         view.fit_pending = true;
@@ -353,7 +402,9 @@ impl Diagram {
             return false;
         }
         view.fit_pending = false;
-        let extent = layout::extent(&view.boxes, self.metrics.padding);
+        let mut covered = view.boxes.clone();
+        covered.extend(view.tags.iter().map(|tag| tag.rect));
+        let extent = layout::extent(&covered, self.metrics.padding);
         let fitted = Viewport::fit(extent, size);
         let changed = fitted != view.viewport;
         view.viewport = fitted;
@@ -388,20 +439,36 @@ struct ModelForm {
     /// Tables left out: still listed (unticked) so they can be put back, but
     /// not walked through, so what lies only beyond them drops out too.
     pruned: HashSet<u32>,
+    /// Link-only tables (classifiers and the like): included, but not walked
+    /// through either, and drawn as a tag beside each table that uses them
+    /// rather than as one table joining them all.
+    links: HashSet<u32>,
 }
 
 impl ModelForm {
-    /// The ticked tables, the seed first.
-    fn chosen(&self) -> Vec<u32> {
-        match &self.graph {
-            Some(Ok(graph)) => graph
-                .reach(self.direction, self.depth, &self.pruned)
-                .iter()
-                .map(|reached| reached.oid)
-                .filter(|oid| !self.pruned.contains(oid))
-                .collect(),
-            _ => Vec::new(),
-        }
+    /// The tables the walk does not go through: the unticked and the
+    /// link-only ones.
+    fn stops(&self) -> HashSet<u32> {
+        self.pruned.union(&self.links).copied().collect()
+    }
+
+    /// The ticked tables, the seed first, and which of them are link-only.
+    fn chosen(&self) -> (Vec<u32>, HashSet<u32>) {
+        let Some(Ok(graph)) = &self.graph else {
+            return (Vec::new(), HashSet::new());
+        };
+        let oids: Vec<u32> = graph
+            .reach(self.direction, self.depth, &self.stops())
+            .iter()
+            .map(|reached| reached.oid)
+            .filter(|oid| !self.pruned.contains(oid))
+            .collect();
+        let links = oids
+            .iter()
+            .copied()
+            .filter(|oid| self.links.contains(oid))
+            .collect();
+        (oids, links)
     }
 }
 
@@ -449,6 +516,7 @@ impl PgGuiApp {
             direction: Direction::Both,
             depth: DEPTH,
             pruned: HashSet::new(),
+            links: HashSet::new(),
         });
 
         let weak = form.downgrade();
@@ -489,13 +557,14 @@ impl PgGuiApp {
                     let Some(Ok(graph)) = &state.graph else {
                         return false;
                     };
-                    let (graph, oids, conn) = (graph.clone(), state.chosen(), state.conn.clone());
+                    let (graph, conn) = (graph.clone(), state.conn.clone());
+                    let (oids, links) = state.chosen();
                     let label = label.clone();
                     app.update(cx, |this, cx| {
                         let load_conn = conn.clone();
                         this.deliver_model(label, output, conn, cx, move || {
                             let mut catalog = db::Catalog::connect(&load_conn)?;
-                            let model = graph.model(&mut catalog, &oids)?;
+                            let model = graph.model(&mut catalog, &oids, &links)?;
                             Ok((graph, model))
                         });
                     })
@@ -518,7 +587,9 @@ impl PgGuiApp {
                         .pb_2()
                         .child(div().text_sm().child(
                             "Pick the tables to include. Unticking a table also leaves out \
-                             the tables reached only through it.",
+                             the tables reached only through it. Mark a classifier or other \
+                             lookup table “link only” to show it as a tag beside each table \
+                             that uses it, rather than as one table joining them all.",
                         ))
                         .child(
                             v_flex()
@@ -675,9 +746,11 @@ impl PgGuiApp {
             .tables
             .iter()
             .map(|t| t.oid)
+            .chain(diagram.model.links.iter().map(|l| l.oid))
             .chain(diagram.undrawn[ix].iter().copied())
             .collect();
         let (graph, conn) = (diagram.graph.clone(), diagram.conn.clone());
+        let links: HashSet<u32> = diagram.model.links.iter().map(|l| l.oid).collect();
         let old = diagram.clone();
         let tables = if added == 1 { "table" } else { "tables" };
         self.set_status(format!("Adding {added} {tables} beside {name}…"), cx);
@@ -685,7 +758,7 @@ impl PgGuiApp {
             let result = cx
                 .background_spawn(async move {
                     let mut catalog = db::Catalog::connect(&conn)?;
-                    graph.model(&mut catalog, &oids)
+                    graph.model(&mut catalog, &oids, &links)
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -722,7 +795,13 @@ impl PgGuiApp {
     ) {
         let text = {
             let view = diagram.view.borrow();
-            data_model::svg::svg(&diagram.model, &view.boxes, &view.edges, &diagram.metrics)
+            data_model::svg::svg(
+                &diagram.model,
+                &view.boxes,
+                &view.edges,
+                &view.tags,
+                &diagram.metrics,
+            )
         };
         let seed = diagram
             .model
@@ -801,7 +880,7 @@ fn table_list(form: &Entity<ModelForm>, state: &ModelForm, cx: &App) -> impl gpu
     };
     let mut rows: Vec<AnyElement> = Vec::new();
     let mut last_hops = None;
-    for reached in graph.reach(state.direction, state.depth, &state.pruned) {
+    for reached in graph.reach(state.direction, state.depth, &state.stops()) {
         if last_hops != Some(reached.hops) {
             last_hops = Some(reached.hops);
             let group = match reached.hops {
@@ -811,30 +890,75 @@ fn table_list(form: &Entity<ModelForm>, state: &ModelForm, cx: &App) -> impl gpu
             };
             rows.push(note(group).pt_1().into_any_element());
         }
-        let oid = reached.oid;
-        let weak = form.downgrade();
-        rows.push(
+        rows.push(table_row(form, state, graph, reached.oid, cx));
+    }
+    if rows.len() == 2 {
+        rows.push(note("No foreign keys lead anywhere from here.".into()).into_any_element());
+    }
+    list.child(v_flex().gap_1().children(rows))
+}
+
+/// One reached table: whether it is in the model, whether it is link-only,
+/// and how many tables it is joined to — a classifier is joined to many,
+/// which is what marking it link-only is for.
+fn table_row(
+    form: &Entity<ModelForm>,
+    state: &ModelForm,
+    graph: &Graph,
+    oid: u32,
+    cx: &App,
+) -> AnyElement {
+    let included = !state.pruned.contains(&oid);
+    let seed = oid == graph.seed;
+    let joined = graph.neighbours(oid).len();
+    let (include, link) = (form.downgrade(), form.downgrade());
+    h_flex()
+        .gap_2()
+        .items_center()
+        .child(
             Checkbox::new(SharedString::from(format!("model-table-{oid}")))
                 .label(graph.qualified_name(oid))
-                .checked(!state.pruned.contains(&oid))
-                .disabled(oid == graph.seed)
+                .checked(included)
+                .disabled(seed)
                 .on_click(move |checked, window, cx| {
                     let checked = *checked;
-                    update(&weak, window, cx, |form| {
+                    update(&include, window, cx, |form| {
                         if checked {
                             form.pruned.remove(&oid);
                         } else {
                             form.pruned.insert(oid);
                         }
                     });
+                }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(if joined == 1 {
+                    "1 link".to_string()
+                } else {
+                    format!("{joined} links")
+                }),
+        )
+        .children((!seed).then(|| {
+            Checkbox::new(SharedString::from(format!("model-link-{oid}")))
+                .label("link only")
+                .checked(state.links.contains(&oid))
+                .disabled(!included)
+                .on_click(move |checked, window, cx| {
+                    let checked = *checked;
+                    update(&link, window, cx, |form| {
+                        if checked {
+                            form.links.insert(oid);
+                        } else {
+                            form.links.remove(&oid);
+                        }
+                    });
                 })
-                .into_any_element(),
-        );
-    }
-    if rows.len() == 2 {
-        rows.push(note("No foreign keys lead anywhere from here.".into()).into_any_element());
-    }
-    list.child(v_flex().gap_1().children(rows))
+        }))
+        .into_any_element()
 }
 
 /// Apply `change` to the form and redraw the dialog.
@@ -870,6 +994,7 @@ mod tests {
     /// One table, `t (id)`, at the layout's (10, 10), shown 1:1.
     fn diagram() -> Diagram {
         let model = DataModel {
+            links: Vec::new(),
             tables: vec![Table {
                 oid: 1,
                 schema: "app".into(),
@@ -898,7 +1023,7 @@ mod tests {
         let diagram = diagram();
         diagram.press((20., 20.));
         assert!(!diagram.drag_to((22., 21.)));
-        assert_eq!(diagram.release(), Some((0, Hit::Header)));
+        assert_eq!(diagram.release(), Some(Click::Table(0, Hit::Header)));
         assert_eq!(origin(&diagram), (10., 10.));
         // Below the header it is not.
         diagram.press((20., 40.));
@@ -958,6 +1083,7 @@ mod tests {
         // order_events (3) references it.
         let keys = vec![fk(2, 1), fk(3, 2)];
         let model = DataModel {
+            links: Vec::new(),
             tables: vec![table(2, "orders")],
             foreign_keys: Vec::new(),
         };
@@ -974,6 +1100,7 @@ mod tests {
 
         let grown = diagram.grown(
             DataModel {
+                links: Vec::new(),
                 tables: vec![
                     table(2, "orders"),
                     table(1, "customers"),
@@ -990,6 +1117,54 @@ mod tests {
         assert_eq!(view.edges.len(), 2);
         assert_eq!(grown.undrawn, vec![Vec::<u32>::new(); 3]);
         assert!(!view.fit_pending);
+    }
+
+    #[test]
+    fn a_link_only_table_is_chosen_but_not_walked_through() {
+        // customers (1) is a classifier: orders (2) and invoices (4) both
+        // reference it.
+        let form = ModelForm {
+            conn: String::new(),
+            graph: Some(Ok(Graph::from_keys(2, vec![fk(2, 1), fk(4, 1)]))),
+            direction: Direction::Both,
+            depth: 5,
+            pruned: HashSet::new(),
+            links: HashSet::from([1]),
+        };
+        let (oids, links) = form.chosen();
+        assert_eq!(oids, vec![2, 1]);
+        assert_eq!(links, HashSet::from([1]));
+    }
+
+    #[test]
+    fn a_still_press_on_a_tag_opens_its_table() {
+        let mut model = DataModel {
+            tables: vec![table(2, "orders")],
+            ..DataModel::default()
+        };
+        model.links.push(crate::data_model::LinkTable {
+            oid: 1,
+            schema: "app".into(),
+            name: "customers".into(),
+        });
+        model.foreign_keys.push(fk(2, 1));
+        let diagram = Diagram::new(
+            "app.orders".into(),
+            String::new(),
+            Graph::from_keys(2, model.foreign_keys.clone()),
+            model,
+            METRICS,
+        );
+        assert_eq!(diagram.undrawn, vec![Vec::<u32>::new()]);
+        let tag = diagram.view.borrow().tags[0].rect;
+        let at = (tag.x + 2., tag.y + 2.);
+        assert_eq!(diagram.tag_at(at), Some(0));
+        diagram.press(at);
+        assert_eq!(diagram.release(), Some(Click::Link(1)));
+        // A press there that pans is not a click.
+        diagram.press(at);
+        assert!(diagram.drag_to((at.0 + 40., at.1)));
+        assert_eq!(diagram.release(), None);
     }
 
     #[test]

@@ -268,6 +268,106 @@ pub fn edges(model: &DataModel, boxes: &[Rect], metrics: &Metrics) -> Vec<Edge> 
         .collect()
 }
 
+/// A link-only table's tag beside a drawn table, and the line between them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tag {
+    /// The link-only table.
+    pub oid: u32,
+    pub label: String,
+    pub rect: Rect,
+    pub edge: Edge,
+}
+
+/// Horizontal space between a box and a tag, where the line and its
+/// markers go.
+const TAG_GAP: f32 = 36.;
+
+/// One tag per foreign key between a drawn table and a link-only one,
+/// beside the drawn table's column row: on its left for a key it holds
+/// (the link-only table is its parent, and parents sit left), on its right
+/// for a key held by the link-only table. Tags on the same row and side
+/// stack downwards.
+#[must_use]
+pub fn tags(model: &DataModel, boxes: &[Rect], metrics: &Metrics) -> Vec<Tag> {
+    let index: HashMap<u32, usize> = model
+        .tables
+        .iter()
+        .enumerate()
+        .map(|(ix, table)| (table.oid, ix))
+        .collect();
+    let mut stacked: HashMap<(usize, bool, i16), usize> = HashMap::new();
+    let mut out = Vec::new();
+    for fk in &model.foreign_keys {
+        let (ix, link, attnum, on_left) = if let Some(link) = model.link(fk.parent) {
+            let Some(&ix) = index.get(&fk.child) else {
+                continue;
+            };
+            (ix, link, fk.child_columns.first(), true)
+        } else if let Some(link) = model.link(fk.child) {
+            let Some(&ix) = index.get(&fk.parent) else {
+                continue;
+            };
+            (ix, link, fk.parent_columns.first(), false)
+        } else {
+            continue;
+        };
+        let table = &model.tables[ix];
+        let b = boxes[ix];
+        let label = if link.schema == table.schema {
+            link.name.clone()
+        } else {
+            format!("{}.{}", link.schema, link.name)
+        };
+        let w = count(label.chars().count()) * metrics.char_width + metrics.padding;
+        let h = metrics.row_height;
+        let slot = stacked
+            .entry((ix, on_left, attnum.copied().unwrap_or_default()))
+            .or_default();
+        let side = if on_left { Side::Left } else { Side::Right };
+        let (_, row_y) = anchor(table, b, attnum, side, metrics);
+        let y = row_y + count(*slot) * (h + 4.);
+        *slot += 1;
+        let (rect, edge) = if on_left {
+            let rect = Rect {
+                x: b.x - TAG_GAP - w,
+                y: y - h / 2.,
+                w,
+                h,
+            };
+            let edge = Edge {
+                from: (b.x, row_y),
+                from_side: Side::Left,
+                to: (rect.x + w, y),
+                to_side: Side::Right,
+                many: !fk.unique,
+            };
+            (rect, edge)
+        } else {
+            let rect = Rect {
+                x: b.x + b.w + TAG_GAP,
+                y: y - h / 2.,
+                w,
+                h,
+            };
+            let edge = Edge {
+                from: (rect.x, y),
+                from_side: Side::Left,
+                to: (b.x + b.w, row_y),
+                to_side: Side::Right,
+                many: !fk.unique,
+            };
+            (rect, edge)
+        };
+        out.push(Tag {
+            oid: link.oid,
+            label,
+            rect,
+            edge,
+        });
+    }
+    out
+}
+
 /// The area `boxes` cover, with `padding` to spare all round; empty when
 /// there are none. Boxes may have been dragged past the origin.
 #[must_use]
@@ -550,6 +650,7 @@ mod tests {
     /// `orders` (seed) → `customers`, `order_events` → `orders`.
     fn shop() -> DataModel {
         DataModel {
+            links: Vec::new(),
             tables: vec![
                 table(2, "orders", &["id", "customer_id"]),
                 table(1, "customers", &["id"]),
@@ -591,6 +692,7 @@ mod tests {
     fn siblings_share_a_layer_without_overlapping() {
         // Both `orders` (seed) and `invoices` reference `customers`.
         let model = DataModel {
+            links: Vec::new(),
             tables: vec![
                 table(2, "orders", &["id", "customer_id"]),
                 table(1, "customers", &["id"]),
@@ -613,6 +715,7 @@ mod tests {
     #[test]
     fn a_self_reference_loops_out_on_the_right() {
         let model = DataModel {
+            links: Vec::new(),
             tables: vec![table(1, "employees", &["id", "manager_id"])],
             foreign_keys: vec![fk(1, 2, 1)],
         };
@@ -625,6 +728,7 @@ mod tests {
     #[test]
     fn boxes_fit_their_widest_row() {
         let model = DataModel {
+            links: Vec::new(),
             tables: vec![table(1, "t", &["a_rather_long_column_name"])],
             foreign_keys: Vec::new(),
         };
@@ -661,6 +765,72 @@ mod tests {
         let taken = [anchor, rect(200., 90., 50., 100.)];
         let placed = place_beside(anchor, Side::Right, (50., 40.), &taken, 20.);
         assert_eq!(placed, rect(200., 210., 50., 40.));
+    }
+
+    #[test]
+    fn link_only_tables_become_tags_beside_each_table_that_uses_them() {
+        use super::super::LinkTable;
+        // orders and invoices both reference the `status` classifier (9),
+        // and the `audit` log (8) references orders.
+        let mut model = DataModel {
+            links: vec![
+                LinkTable {
+                    oid: 9,
+                    schema: "app".into(),
+                    name: "status".into(),
+                },
+                LinkTable {
+                    oid: 8,
+                    schema: "log".into(),
+                    name: "audit".into(),
+                },
+            ],
+            tables: vec![
+                table(2, "orders", &["id", "status_id"]),
+                table(4, "invoices", &["id", "status_id"]),
+            ],
+            foreign_keys: vec![fk(2, 2, 9), fk(4, 2, 9), fk(8, 1, 2)],
+        };
+        model.foreign_keys[1].unique = true;
+        let layout = layout(&model, &METRICS);
+        // The classifier does not join the two tables into one layer chain.
+        assert_eq!(layout.edges, Vec::new());
+        let tags = tags(&model, &layout.boxes, &METRICS);
+        assert_eq!(tags.len(), 3);
+        let orders = layout.boxes[0];
+
+        let status = &tags[0];
+        assert_eq!((status.oid, status.label.as_str()), (9, "status"));
+        assert!(status.rect.x + status.rect.w < orders.x);
+        assert_eq!(status.edge.from, (orders.x, orders.y + 24. + 20. + 10.));
+        assert!(status.edge.many);
+        assert!(!tags[1].edge.many);
+
+        // Another schema is named; a key held by the link-only table goes
+        // on the right, from the tag to the referenced row.
+        let audit = &tags[2];
+        assert_eq!(audit.label, "log.audit");
+        assert!(audit.rect.x > orders.x + orders.w);
+        assert_eq!(audit.edge.to, (orders.x + orders.w, orders.y + 24. + 10.));
+        assert_eq!(audit.edge.from.0, audit.rect.x);
+    }
+
+    #[test]
+    fn tags_on_one_row_stack() {
+        use super::super::LinkTable;
+        let link = |oid, name: &str| LinkTable {
+            oid,
+            schema: "app".into(),
+            name: name.into(),
+        };
+        let model = DataModel {
+            links: vec![link(8, "a"), link(9, "b")],
+            tables: vec![table(1, "t", &["id"])],
+            foreign_keys: vec![fk(8, 1, 1), fk(9, 1, 1)],
+        };
+        let boxes = layout(&model, &METRICS).boxes;
+        let tags = tags(&model, &boxes, &METRICS);
+        assert_eq!(tags[1].rect.y, tags[0].rect.y + 24.);
     }
 
     #[test]
@@ -729,6 +899,7 @@ mod tests {
     #[test]
     fn an_empty_model_lays_out_to_nothing() {
         let model = DataModel {
+            links: Vec::new(),
             tables: Vec::new(),
             foreign_keys: Vec::new(),
         };

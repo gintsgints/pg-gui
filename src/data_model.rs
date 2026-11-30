@@ -20,12 +20,36 @@ use postgres::SimpleQueryRow;
 use crate::db::{Catalog, quote_literal};
 
 /// The tables of one data model and the foreign keys among them.
+#[derive(Default)]
 pub struct DataModel {
     /// The table the model was drawn around first, the rest by schema and
     /// name.
     pub tables: Vec<Table>,
-    /// Foreign keys whose both ends are in `tables`, by name.
+    /// Link-only tables, by schema and name: classifiers and other lookup
+    /// tables the user wants to see referenced but not drawn as one shared
+    /// table, which would make every table that uses them look related.
+    /// They get no box (and no entity in Mermaid); each key onto or from one
+    /// is drawn as a tag beside the table on the other end.
+    pub links: Vec<LinkTable>,
+    /// Foreign keys between two tables of `tables`, or between one of them
+    /// and one of `links`, by name.
     pub foreign_keys: Vec<ForeignKey>,
+}
+
+/// A link-only table of a [`DataModel`]: just what names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkTable {
+    pub oid: u32,
+    pub schema: String,
+    pub name: String,
+}
+
+impl DataModel {
+    /// The link-only table `oid`, if it is one.
+    #[must_use]
+    pub fn link(&self, oid: u32) -> Option<&LinkTable> {
+        self.links.iter().find(|link| link.oid == oid)
+    }
 }
 
 pub struct Table {
@@ -104,7 +128,7 @@ pub fn load(
         .iter()
         .map(|reached| reached.oid)
         .collect();
-    let model = graph.model(catalog, &oids)?;
+    let model = graph.model(catalog, &oids, &HashSet::new())?;
     Ok((graph, model))
 }
 
@@ -232,22 +256,52 @@ impl Graph {
     }
 
     /// The data model of the tables `oids` names, with their columns and
-    /// the foreign keys among them.
-    pub fn model(&self, catalog: &mut Catalog, oids: &[u32]) -> Result<DataModel, String> {
-        let mut tables = load_tables(catalog, oids)?;
+    /// the foreign keys among them. Those also in `links` are link-only:
+    /// named, not read, and never joined to each other.
+    pub fn model(
+        &self,
+        catalog: &mut Catalog,
+        oids: &[u32],
+        links: &HashSet<u32>,
+    ) -> Result<DataModel, String> {
+        let drawn: Vec<u32> = oids
+            .iter()
+            .copied()
+            .filter(|oid| !links.contains(oid) || *oid == self.seed)
+            .collect();
+        let mut tables = load_tables(catalog, &drawn)?;
         let seed = self.seed;
         tables.sort_by(|a, b| {
             (a.oid != seed, &a.schema, &a.name).cmp(&(b.oid != seed, &b.schema, &b.name))
         });
-        let kept: HashSet<u32> = oids.iter().copied().collect();
+        let drawn: HashSet<u32> = drawn.into_iter().collect();
+        let mut link_tables: Vec<LinkTable> = oids
+            .iter()
+            .filter(|oid| !drawn.contains(oid))
+            .filter_map(|&oid| {
+                let (schema, name) = self.names.get(&oid)?;
+                Some(LinkTable {
+                    oid,
+                    schema: schema.clone(),
+                    name: name.clone(),
+                })
+            })
+            .collect();
+        link_tables.sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));
+        let linked: HashSet<u32> = link_tables.iter().map(|link| link.oid).collect();
         let foreign_keys = self
             .foreign_keys
             .iter()
-            .filter(|fk| kept.contains(&fk.child) && kept.contains(&fk.parent))
+            .filter(|fk| {
+                let (child, parent) = (drawn.contains(&fk.child), drawn.contains(&fk.parent));
+                (child && (parent || linked.contains(&fk.parent)))
+                    || (parent && linked.contains(&fk.child))
+            })
             .cloned()
             .collect();
         Ok(DataModel {
             tables,
+            links: link_tables,
             foreign_keys,
         })
     }
@@ -343,7 +397,10 @@ pub fn mermaid(model: &DataModel) -> String {
     let qualify = model
         .tables
         .iter()
-        .any(|t| t.schema != model.tables[0].schema);
+        .map(|t| &t.schema)
+        .chain(model.links.iter().map(|l| &l.schema))
+        .any(|schema| *schema != model.tables[0].schema);
+    let notes = link_notes(model, qualify);
     let names: BTreeMap<u32, String> = model
         .tables
         .iter()
@@ -378,9 +435,13 @@ pub fn mermaid(model: &DataModel) -> String {
                 (false, true) => " FK",
                 (false, false) => "",
             };
+            let note = notes
+                .get(&(table.oid, column.attnum))
+                .map(|notes| format!(" \"{}\"", notes.join(", ").replace('"', "'")))
+                .unwrap_or_default();
             let _ = writeln!(
                 out,
-                "        {} {}{keys}",
+                "        {} {}{keys}{note}",
                 attribute_word(&column.data_type),
                 attribute_word(&column.name),
             );
@@ -389,6 +450,9 @@ pub fn mermaid(model: &DataModel) -> String {
     }
 
     for fk in &model.foreign_keys {
+        if !names.contains_key(&fk.child) || !names.contains_key(&fk.parent) {
+            continue;
+        }
         let child = model.tables.iter().find(|t| t.oid == fk.child);
         let column =
             |attnum: &i16| child.and_then(|t| t.columns.iter().find(|c| c.attnum == *attnum));
@@ -412,6 +476,38 @@ pub fn mermaid(model: &DataModel) -> String {
         );
     }
     out
+}
+
+/// The notes link-only tables put on drawn columns, by `(table, attnum)`:
+/// a key onto one becomes `→ name` on the referencing column, a key from
+/// one `← name` on the referenced column.
+fn link_notes(model: &DataModel, qualify: bool) -> BTreeMap<(u32, i16), Vec<String>> {
+    let link_name = |link: &LinkTable| {
+        if qualify {
+            format!("{}.{}", link.schema, link.name)
+        } else {
+            link.name.clone()
+        }
+    };
+    let mut notes: BTreeMap<(u32, i16), Vec<String>> = BTreeMap::new();
+    for fk in &model.foreign_keys {
+        if let Some(link) = model.link(fk.parent) {
+            if let Some(&attnum) = fk.child_columns.first() {
+                notes
+                    .entry((fk.child, attnum))
+                    .or_default()
+                    .push(format!("→ {}", link_name(link)));
+            }
+        } else if let Some(link) = model.link(fk.child)
+            && let Some(&attnum) = fk.parent_columns.first()
+        {
+            notes
+                .entry((fk.parent, attnum))
+                .or_default()
+                .push(format!("← {}", link_name(link)));
+        }
+    }
+    notes
 }
 
 /// An entity name as Mermaid accepts it: bare when it is a plain word,
@@ -590,6 +686,48 @@ mod tests {
     }
 
     #[test]
+    fn mermaid_notes_link_only_tables_on_the_columns_instead_of_drawing_them() {
+        let model = DataModel {
+            links: vec![
+                LinkTable {
+                    oid: 9,
+                    schema: "app".into(),
+                    name: "status".into(),
+                },
+                LinkTable {
+                    oid: 8,
+                    schema: "app".into(),
+                    name: "audit".into(),
+                },
+            ],
+            tables: vec![table(
+                2,
+                "app",
+                "orders",
+                vec![
+                    column(1, "id", "integer", true, true),
+                    column(2, "status_id", "integer", true, false),
+                ],
+            )],
+            foreign_keys: vec![
+                fk("orders_status_fkey", 2, &[2], 9),
+                fk("audit_order_fkey", 8, &[1], 2),
+            ],
+        };
+        let text = mermaid(&model);
+        assert!(
+            text.contains("        integer status_id FK \"→ status\"\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("        integer id PK \"← audit\"\n"),
+            "{text}"
+        );
+        assert!(!text.contains("||"), "{text}");
+        assert!(!text.contains("status {"), "{text}");
+    }
+
+    #[test]
     fn int_array_parses_the_text_form() {
         assert_eq!(int_array("{2}"), vec![2]);
         assert_eq!(int_array("{1,3}"), vec![1, 3]);
@@ -618,6 +756,7 @@ mod tests {
     #[test]
     fn mermaid_draws_tables_and_relationships() {
         let model = DataModel {
+            links: Vec::new(),
             tables: vec![
                 table(
                     2,
@@ -662,6 +801,7 @@ mod tests {
         let mut profile = fk("profile_fk", 2, &[1], 1);
         profile.unique = true;
         let model = DataModel {
+            links: Vec::new(),
             tables: vec![
                 table(
                     1,
