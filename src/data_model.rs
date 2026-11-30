@@ -1,11 +1,13 @@
-//! The data model around one table: the table, every table its foreign keys
-//! connect it to within a number of hops (in either direction), and the
-//! foreign keys between them — rendered as a Mermaid `erDiagram`.
+//! The data model around one table: the table, the tables its foreign keys
+//! connect it to within a number of hops, and the foreign keys between them —
+//! rendered as a Mermaid `erDiagram`.
 //!
-//! Loading reads every foreign key in the database in one query and walks
-//! the graph here ([`neighbourhood`]), rather than with a recursive CTE, so
-//! the walk is plain Rust the tests can drive. Only the tables the walk
-//! reaches have their columns read, again in one query.
+//! Loading reads every foreign key in the database in one query into a
+//! [`Graph`] and walks it here ([`Graph::reach`]), rather than with a
+//! recursive CTE, so the walk is plain Rust the tests can drive and the Data
+//! Model dialog can re-run it on every pick without a round trip. Only the
+//! tables finally chosen have their columns read ([`Graph::model`]), again in
+//! one query.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -42,6 +44,7 @@ pub struct Column {
 
 /// One foreign key, from the referencing (`child`) table to the referenced
 /// (`parent`) one.
+#[derive(Clone)]
 pub struct ForeignKey {
     pub name: String,
     pub child: u32,
@@ -53,6 +56,34 @@ pub struct ForeignKey {
     pub unique: bool,
 }
 
+/// Which foreign keys a walk follows from a table it has reached.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Direction {
+    /// Both kinds below.
+    Both,
+    /// The table's own keys, to the tables it references.
+    References,
+    /// Other tables' keys onto it, to the tables that reference it.
+    ReferencedBy,
+}
+
+/// A table a walk reached, `hops` foreign keys away from the seed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Reached {
+    pub oid: u32,
+    pub hops: usize,
+}
+
+/// Every foreign key in the database, the names of the tables they join,
+/// and the table a data model is drawn around.
+#[derive(Clone)]
+pub struct Graph {
+    pub seed: u32,
+    /// `(schema, name)` of the seed and of every table a foreign key joins.
+    names: BTreeMap<u32, (String, String)>,
+    foreign_keys: Vec<ForeignKey>,
+}
+
 /// Read the data model around `schema.table`: the tables at most `depth`
 /// foreign-key hops away from it, following keys in both directions.
 pub fn load(
@@ -61,29 +92,119 @@ pub fn load(
     table: &str,
     depth: usize,
 ) -> Result<DataModel, String> {
-    let seed = catalog
-        .scalar(&format!(
-            "SELECT c.oid FROM pg_catalog.pg_class c \
-             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             WHERE n.nspname = {schema} AND c.relname = {table} AND c.relkind IN ('r', 'p')",
-            schema = quote_literal(schema),
-            table = quote_literal(table),
-        ))?
-        .and_then(|oid| oid.parse().ok())
-        .ok_or_else(|| format!("table {schema}.{table} not found"))?;
+    let graph = Graph::load(catalog, schema, table)?;
+    let oids: Vec<u32> = graph
+        .reach(Direction::Both, depth, &HashSet::new())
+        .iter()
+        .map(|reached| reached.oid)
+        .collect();
+    graph.model(catalog, &oids)
+}
 
-    let mut foreign_keys = load_foreign_keys(catalog)?;
-    let oids = neighbourhood(seed, &foreign_keys, depth);
-    let mut tables = load_tables(catalog, &oids)?;
-    tables.sort_by(|a, b| {
-        (a.oid != seed, &a.schema, &a.name).cmp(&(b.oid != seed, &b.schema, &b.name))
-    });
-    let kept: HashSet<u32> = oids.into_iter().collect();
-    foreign_keys.retain(|fk| kept.contains(&fk.child) && kept.contains(&fk.parent));
-    Ok(DataModel {
-        tables,
-        foreign_keys,
-    })
+impl Graph {
+    /// The foreign-key graph, seeded at `schema.table`.
+    pub fn load(catalog: &mut Catalog, schema: &str, table: &str) -> Result<Self, String> {
+        let seed = catalog
+            .scalar(&format!(
+                "SELECT c.oid FROM pg_catalog.pg_class c \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = {schema} AND c.relname = {table} AND c.relkind IN ('r', 'p')",
+                schema = quote_literal(schema),
+                table = quote_literal(table),
+            ))?
+            .and_then(|oid| oid.parse().ok())
+            .ok_or_else(|| format!("table {schema}.{table} not found"))?;
+        let foreign_keys = load_foreign_keys(catalog)?;
+        let mut oids: Vec<u32> = foreign_keys
+            .iter()
+            .flat_map(|fk| [fk.child, fk.parent])
+            .chain([seed])
+            .collect();
+        oids.sort_unstable();
+        oids.dedup();
+        let names = catalog
+            .rows(&format!(
+                "SELECT c.oid, n.nspname, c.relname FROM pg_catalog.pg_class c \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE c.oid = ANY ({}::pg_catalog.oid[])",
+                oid_array(&oids),
+            ))?
+            .iter()
+            .map(|row| (number(row, 0), (text(row, 1), text(row, 2))))
+            .collect();
+        Ok(Self {
+            seed,
+            names,
+            foreign_keys,
+        })
+    }
+
+    /// `schema.name` of a table in the graph.
+    pub fn qualified_name(&self, oid: u32) -> String {
+        self.names.get(&oid).map_or_else(
+            || oid.to_string(),
+            |(schema, name)| format!("{schema}.{name}"),
+        )
+    }
+
+    /// The tables at most `depth` foreign-key hops from the seed, following
+    /// keys in `direction`, in the order a breadth-first walk reaches them
+    /// (the seed first). A table in `pruned` is reached but not walked
+    /// through, so what lies only beyond it drops out — the dialog's way of
+    /// leaving a branch out of the model.
+    pub fn reach(&self, direction: Direction, depth: usize, pruned: &HashSet<u32>) -> Vec<Reached> {
+        let mut reached = vec![Reached {
+            oid: self.seed,
+            hops: 0,
+        }];
+        let mut visited = HashSet::from([self.seed]);
+        let mut queue = VecDeque::from([(self.seed, 0)]);
+        while let Some((oid, hops)) = queue.pop_front() {
+            if hops == depth {
+                continue;
+            }
+            for fk in &self.foreign_keys {
+                let next = if fk.child == oid && direction != Direction::ReferencedBy {
+                    fk.parent
+                } else if fk.parent == oid && direction != Direction::References {
+                    fk.child
+                } else {
+                    continue;
+                };
+                if visited.insert(next) {
+                    reached.push(Reached {
+                        oid: next,
+                        hops: hops + 1,
+                    });
+                    if !pruned.contains(&next) {
+                        queue.push_back((next, hops + 1));
+                    }
+                }
+            }
+        }
+        reached
+    }
+
+    /// The data model of the tables `oids` names, with their columns and
+    /// the foreign keys among them.
+    pub fn model(&self, catalog: &mut Catalog, oids: &[u32]) -> Result<DataModel, String> {
+        let mut tables = load_tables(catalog, oids)?;
+        let seed = self.seed;
+        tables.sort_by(|a, b| {
+            (a.oid != seed, &a.schema, &a.name).cmp(&(b.oid != seed, &b.schema, &b.name))
+        });
+        let kept: HashSet<u32> = oids.iter().copied().collect();
+        let foreign_keys = self
+            .foreign_keys
+            .iter()
+            .filter(|fk| kept.contains(&fk.child) && kept.contains(&fk.parent))
+            .cloned()
+            .collect();
+        Ok(DataModel {
+            tables,
+            foreign_keys,
+        })
+    }
 }
 
 /// Every foreign key in the database. The copies Postgres makes of a
@@ -118,11 +239,6 @@ fn load_foreign_keys(catalog: &mut Catalog) -> Result<Vec<ForeignKey>, String> {
 
 /// The tables `oids` names with their columns, in attribute order.
 fn load_tables(catalog: &mut Catalog, oids: &[u32]) -> Result<Vec<Table>, String> {
-    let list = oids
-        .iter()
-        .map(u32::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
     // A LEFT JOIN, so a table without columns still comes back as one row.
     let rows = catalog.rows(&format!(
         "SELECT c.oid, n.nspname, c.relname, a.attnum, a.attname, \
@@ -135,7 +251,7 @@ fn load_tables(catalog: &mut Catalog, oids: &[u32]) -> Result<Vec<Table>, String
          LEFT JOIN pg_catalog.pg_index i ON i.indrelid = c.oid AND i.indisprimary \
          WHERE c.oid = ANY ({list}::pg_catalog.oid[]) \
          ORDER BY c.oid, a.attnum",
-        list = quote_literal(&format!("{{{list}}}")),
+        list = oid_array(oids),
     ))?;
     let mut tables: BTreeMap<u32, Table> = BTreeMap::new();
     for row in &rows {
@@ -160,31 +276,14 @@ fn load_tables(catalog: &mut Catalog, oids: &[u32]) -> Result<Vec<Table>, String
     Ok(tables.into_values().collect())
 }
 
-/// The tables at most `depth` foreign-key hops from `seed`, following keys
-/// both ways, in the order a breadth-first walk reaches them (`seed` first).
-fn neighbourhood(seed: u32, foreign_keys: &[ForeignKey], depth: usize) -> Vec<u32> {
-    let mut reached = vec![seed];
-    let mut visited = HashSet::from([seed]);
-    let mut queue = VecDeque::from([(seed, 0)]);
-    while let Some((oid, hops)) = queue.pop_front() {
-        if hops == depth {
-            continue;
-        }
-        for fk in foreign_keys {
-            let next = if fk.child == oid {
-                fk.parent
-            } else if fk.parent == oid {
-                fk.child
-            } else {
-                continue;
-            };
-            if visited.insert(next) {
-                reached.push(next);
-                queue.push_back((next, hops + 1));
-            }
-        }
-    }
-    reached
+/// `oids` as a quoted array literal, `'{1,2}'`.
+fn oid_array(oids: &[u32]) -> String {
+    let list = oids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    quote_literal(&format!("{{{list}}}"))
 }
 
 /// The model as a Mermaid `erDiagram`. Names are schema-qualified only when
@@ -357,25 +456,72 @@ mod tests {
         }
     }
 
-    #[test]
-    fn neighbourhood_follows_keys_both_ways_up_to_depth() {
-        // 1 customers ← 2 orders ← 3 order_events; 4 is unrelated.
-        let keys = [fk("orders_fk", 2, &[2], 1), fk("events_fk", 3, &[2], 2)];
-        assert_eq!(neighbourhood(2, &keys, 0), vec![2]);
-        assert_eq!(neighbourhood(2, &keys, 1), vec![2, 1, 3]);
-        assert_eq!(neighbourhood(1, &keys, 1), vec![1, 2]);
-        assert_eq!(neighbourhood(1, &keys, 2), vec![1, 2, 3]);
-        assert_eq!(neighbourhood(4, &keys, 5), vec![4]);
+    fn graph(seed: u32, foreign_keys: Vec<ForeignKey>) -> Graph {
+        Graph {
+            seed,
+            names: BTreeMap::new(),
+            foreign_keys,
+        }
+    }
+
+    /// The oids `reach` returns, in order.
+    fn reach(graph: &Graph, direction: Direction, depth: usize, pruned: &[u32]) -> Vec<u32> {
+        graph
+            .reach(direction, depth, &pruned.iter().copied().collect())
+            .iter()
+            .map(|reached| reached.oid)
+            .collect()
+    }
+
+    /// 1 `customers` ← 2 `orders` ← 3 `order_events`; 4 is unrelated.
+    fn shop(seed: u32) -> Graph {
+        graph(
+            seed,
+            vec![fk("orders_fk", 2, &[2], 1), fk("events_fk", 3, &[2], 2)],
+        )
     }
 
     #[test]
-    fn neighbourhood_survives_cycles_and_self_references() {
-        let keys = [
+    fn reach_follows_keys_both_ways_up_to_depth() {
+        assert_eq!(reach(&shop(2), Direction::Both, 0, &[]), vec![2]);
+        assert_eq!(reach(&shop(2), Direction::Both, 1, &[]), vec![2, 1, 3]);
+        assert_eq!(reach(&shop(1), Direction::Both, 1, &[]), vec![1, 2]);
+        assert_eq!(reach(&shop(1), Direction::Both, 2, &[]), vec![1, 2, 3]);
+        assert_eq!(reach(&shop(4), Direction::Both, 5, &[]), vec![4]);
+        let hops: Vec<usize> = shop(1)
+            .reach(Direction::Both, 2, &HashSet::new())
+            .iter()
+            .map(|reached| reached.hops)
+            .collect();
+        assert_eq!(hops, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn reach_follows_only_the_chosen_direction() {
+        assert_eq!(reach(&shop(2), Direction::References, 3, &[]), vec![2, 1]);
+        assert_eq!(reach(&shop(2), Direction::ReferencedBy, 3, &[]), vec![2, 3]);
+        assert_eq!(
+            reach(&shop(3), Direction::References, 3, &[]),
+            vec![3, 2, 1]
+        );
+        assert_eq!(reach(&shop(3), Direction::ReferencedBy, 3, &[]), vec![3]);
+    }
+
+    #[test]
+    fn reach_lists_a_pruned_table_but_not_what_lies_beyond_it() {
+        assert_eq!(reach(&shop(1), Direction::Both, 5, &[2]), vec![1, 2]);
+        // Pruning the seed changes nothing: it is always walked from.
+        assert_eq!(reach(&shop(1), Direction::Both, 5, &[1]), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn reach_survives_cycles_and_self_references() {
+        let keys = vec![
             fk("a_b", 1, &[1], 2),
             fk("b_a", 2, &[1], 1),
             fk("a_parent", 1, &[2], 1),
         ];
-        assert_eq!(neighbourhood(1, &keys, 10), vec![1, 2]);
+        assert_eq!(reach(&graph(1, keys), Direction::Both, 10, &[]), vec![1, 2]);
     }
 
     #[test]

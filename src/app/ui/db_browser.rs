@@ -1,8 +1,8 @@
 //! The object browser: the database panel's schema tree.
 
 use gpui::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    Styled as _, div, px,
+    AnyElement, App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, Styled as _, div, px,
 };
 use gpui_component::{
     ActiveTheme as _, Sizable as _,
@@ -11,6 +11,7 @@ use gpui_component::{
     h_flex,
     input::Input,
     list::ListItem,
+    menu::{PopupMenu, PopupMenuItem},
     tree::tree,
     v_flex,
 };
@@ -96,68 +97,74 @@ impl PgGuiApp {
             message("No schemas", false)
         } else {
             let view = cx.entity();
+            let menu_view = view.clone();
             div()
                 .size_full()
                 .px_1()
-                .child(tree(
-                    &self.db_tree_state,
-                    move |ix, entry, _selected, _window, cx| {
-                        view.update(cx, |this, cx| {
-                            let item = entry.item();
-                            // A text glyph rather than an `IconName` SVG:
-                            // an arrow for expandable nodes, blank for leaves.
-                            // See `tree_row_action` for why a tree row keeps
-                            // its element count down.
-                            let glyph = if !entry.is_folder() {
-                                ""
-                            } else if entry.is_expanded() {
-                                "▾"
-                            } else {
-                                "▸"
-                            };
-                            let label_row = h_flex()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .w_4()
-                                        .flex_none()
-                                        .text_center()
-                                        // Sidebar foreground, not muted: the
-                                        // arrow is a single thin glyph and the
-                                        // muted tone all but disappears on a
-                                        // dark theme.
-                                        .text_color(cx.theme().sidebar_foreground)
-                                        .child(glyph),
-                                )
-                                .child(item.label.clone());
-                            let list_item = ListItem::new(ix)
-                                .w_full()
-                                .h(Self::tree_row_height(cx))
-                                .rounded(cx.theme().radius)
-                                .px_2()
-                                .pl(px(14.) * entry.depth() + px(8.));
-                            if entry.is_folder() {
-                                // Folders expand through the tree's own click
-                                // handling; only object leaves open.
-                                list_item.child(
-                                    h_flex()
-                                        .group("db-row")
-                                        .w_full()
-                                        .items_center()
-                                        .child(Self::clip_label(label_row.flex_1()))
-                                        .children(this.db_folder_actions(&item.id, cx)),
-                                )
-                            } else {
-                                let list_item =
-                                    list_item.child(Self::clip_label(label_row.w_full()));
-                                let id = item.id.clone();
-                                list_item.on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_db_object(&id, window, cx);
-                                }))
-                            }
-                        })
-                    },
-                ))
+                .child(
+                    tree(
+                        &self.db_tree_state,
+                        move |ix, entry, _selected, _window, cx| {
+                            view.update(cx, |this, cx| {
+                                let item = entry.item();
+                                // A text glyph rather than an `IconName` SVG:
+                                // an arrow for expandable nodes, blank for leaves.
+                                // See `tree_row_action` for why a tree row keeps
+                                // its element count down.
+                                let glyph = if !entry.is_folder() {
+                                    ""
+                                } else if entry.is_expanded() {
+                                    "▾"
+                                } else {
+                                    "▸"
+                                };
+                                let label_row = h_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .w_4()
+                                            .flex_none()
+                                            .text_center()
+                                            // Sidebar foreground, not muted: the
+                                            // arrow is a single thin glyph and the
+                                            // muted tone all but disappears on a
+                                            // dark theme.
+                                            .text_color(cx.theme().sidebar_foreground)
+                                            .child(glyph),
+                                    )
+                                    .child(item.label.clone());
+                                let list_item = ListItem::new(ix)
+                                    .w_full()
+                                    .h(Self::tree_row_height(cx))
+                                    .rounded(cx.theme().radius)
+                                    .px_2()
+                                    .pl(px(14.) * entry.depth() + px(8.));
+                                if entry.is_folder() {
+                                    // Folders expand through the tree's own click
+                                    // handling; only object leaves open.
+                                    list_item.child(
+                                        h_flex()
+                                            .group("db-row")
+                                            .w_full()
+                                            .items_center()
+                                            .child(Self::clip_label(label_row.flex_1()))
+                                            .children(this.db_folder_actions(&item.id, cx)),
+                                    )
+                                } else {
+                                    let list_item =
+                                        list_item.child(Self::clip_label(label_row.w_full()));
+                                    let id = item.id.clone();
+                                    list_item.on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_db_object(&id, window, cx);
+                                    }))
+                                }
+                            })
+                        },
+                    )
+                    .context_menu(move |_, entry, menu, _, cx| {
+                        Self::db_row_menu(&menu_view, &entry.item().id, menu, cx)
+                    }),
+                )
                 .into_any_element()
         }
     }
@@ -177,9 +184,11 @@ impl PgGuiApp {
                 SharedString::from(format!("db-model-{id}")),
                 "db-row",
                 "⇄",
-                "Copy Data Model as Mermaid",
+                "Data Model\u{2026}",
                 cx,
-                cx.listener(move |this, _, _, cx| this.copy_data_model(&model_id, cx)),
+                cx.listener(move |this, _, window, cx| {
+                    this.show_data_model_dialog(&model_id, window, cx);
+                }),
             ));
         }
         let refresh_id = id.clone();
@@ -192,5 +201,39 @@ impl PgGuiApp {
             cx.listener(move |this, _, _, cx| this.refresh_db_node(refresh_id.clone(), cx)),
         ));
         actions
+    }
+
+    /// The right-click menu of a browser row: the data model items on a
+    /// table, and Refresh on every folder. An object leaf gets none.
+    fn db_row_menu(view: &Entity<Self>, id: &SharedString, menu: PopupMenu, cx: &App) -> PopupMenu {
+        let Some(node) = db_tree::find(&view.read(cx).db_nodes, id) else {
+            return menu;
+        };
+        if node.is_leaf() {
+            return menu;
+        }
+        let menu = if node.kind == NodeKind::Table {
+            let (dialog, copy) = (view.clone(), view.clone());
+            let (dialog_id, copy_id) = (id.clone(), id.clone());
+            menu.item(
+                PopupMenuItem::new("Data Model\u{2026}").on_click(move |_, window, cx| {
+                    dialog.update(cx, |this, cx| {
+                        this.show_data_model_dialog(&dialog_id, window, cx);
+                    });
+                }),
+            )
+            .item(
+                PopupMenuItem::new("Copy Data Model as Mermaid").on_click(move |_, _, cx| {
+                    copy.update(cx, |this, cx| this.copy_data_model(&copy_id, cx));
+                }),
+            )
+            .separator()
+        } else {
+            menu
+        };
+        let (refresh, refresh_id) = (view.clone(), id.clone());
+        menu.item(PopupMenuItem::new("Refresh").on_click(move |_, _, cx| {
+            refresh.update(cx, |this, cx| this.refresh_db_node(refresh_id.clone(), cx));
+        }))
     }
 }

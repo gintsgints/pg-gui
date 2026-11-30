@@ -180,7 +180,7 @@ impl DbNode {
     }
 
     /// True while this node has never been expandable.
-    fn is_leaf(&self) -> bool {
+    pub fn is_leaf(&self) -> bool {
         matches!(self.load, Load::Leaf)
     }
 
