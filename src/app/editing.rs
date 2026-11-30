@@ -218,14 +218,22 @@ impl PgGuiApp {
         }
     }
 
-    /// Escape ends snippet mode (and still bubbles on to the editor).
+    /// Escape ends snippet mode and dismisses the hover and diagnostic
+    /// popovers (and still bubbles on to the editor). gpui-component only
+    /// closes those on a mouse move inside the editor, so one opened by
+    /// cmd-j, or left behind when the pointer leaves the editor over the
+    /// tab bar, would otherwise stay on screen (issue #38).
     pub(in crate::app) fn on_editor_escape(
         &mut self,
         _: &InputEscape,
         _: &mut Window,
-        _: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
         self.tabs[self.active_tab].snippet_mode = false;
+        self.editor().update(cx, |state, cx| {
+            state.clear_hover_state(cx);
+            state.clear_diagnostic_popover(cx);
+        });
     }
 
     /// AI Complete (cmd-i / ctrl-space): a fix for the errors in the
