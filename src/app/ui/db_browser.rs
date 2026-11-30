@@ -17,6 +17,7 @@ use gpui_component::{
 
 use crate::RefreshDbTree;
 use crate::app::{DbSchemaLoad, PgGuiApp};
+use crate::db_tree::{self, NodeKind};
 
 impl PgGuiApp {
     /// The database object browser (left panel): a header with a system-schema
@@ -101,7 +102,7 @@ impl PgGuiApp {
                 .child(tree(
                     &self.db_tree_state,
                     move |ix, entry, _selected, _window, cx| {
-                        view.update(cx, |_, cx| {
+                        view.update(cx, |this, cx| {
                             let item = entry.item();
                             // A text glyph rather than an `IconName` SVG:
                             // an arrow for expandable nodes, blank for leaves.
@@ -137,26 +138,14 @@ impl PgGuiApp {
                                 .pl(px(14.) * entry.depth() + px(8.));
                             if entry.is_folder() {
                                 // Folders expand through the tree's own click
-                                // handling; only object leaves open. A refresh
-                                // action re-fetches this folder's contents so
-                                // objects created since the last load appear.
-                                let node_id = item.id.clone();
+                                // handling; only object leaves open.
                                 list_item.child(
                                     h_flex()
                                         .group("db-row")
                                         .w_full()
                                         .items_center()
                                         .child(Self::clip_label(label_row.flex_1()))
-                                        .child(Self::tree_row_action(
-                                            SharedString::from(format!("db-refresh-{}", item.id)),
-                                            "db-row",
-                                            "↻",
-                                            "Refresh",
-                                            cx,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.refresh_db_node(node_id.clone(), cx);
-                                            }),
-                                        )),
+                                        .children(this.db_folder_actions(&item.id, cx)),
                                 )
                             } else {
                                 let list_item =
@@ -171,5 +160,37 @@ impl PgGuiApp {
                 ))
                 .into_any_element()
         }
+    }
+
+    /// The hover actions on a folder row: a refresh that re-fetches the
+    /// folder's contents so objects created since the last load appear, and
+    /// on a table row a copy of the data model around it.
+    fn db_folder_actions(
+        &self,
+        id: &SharedString,
+        cx: &mut Context<Self>,
+    ) -> Vec<gpui::Stateful<gpui::Div>> {
+        let mut actions = Vec::new();
+        if db_tree::find(&self.db_nodes, id).is_some_and(|node| node.kind == NodeKind::Table) {
+            let model_id = id.clone();
+            actions.push(Self::tree_row_action(
+                SharedString::from(format!("db-model-{id}")),
+                "db-row",
+                "⇄",
+                "Copy Data Model as Mermaid",
+                cx,
+                cx.listener(move |this, _, _, cx| this.copy_data_model(&model_id, cx)),
+            ));
+        }
+        let refresh_id = id.clone();
+        actions.push(Self::tree_row_action(
+            SharedString::from(format!("db-refresh-{id}")),
+            "db-row",
+            "↻",
+            "Refresh",
+            cx,
+            cx.listener(move |this, _, _, cx| this.refresh_db_node(refresh_id.clone(), cx)),
+        ));
+        actions
     }
 }

@@ -32,6 +32,7 @@ use crate::{config, db, db_tree, debug, definitions, file_tree, lsp, snippets, s
 
 mod compare;
 mod connection;
+mod data_model;
 mod debugger;
 mod editing;
 mod file_ops;

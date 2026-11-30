@@ -4,6 +4,7 @@
 mod ai;
 mod app;
 mod config;
+mod data_model;
 mod db;
 mod db_tree;
 mod debug;

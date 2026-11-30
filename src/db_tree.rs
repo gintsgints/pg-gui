@@ -229,7 +229,10 @@ impl DbNode {
             sub("cons", "Constraints", NodeKind::ConstraintsFolder),
             sub("trg", "Triggers", NodeKind::TriggersFolder),
         ];
-        DbNode::container(id, name, NodeKind::Table, schema, children)
+        let mut node = DbNode::container(id, name, NodeKind::Table, schema, children);
+        // The table's own name, for actions on the table row itself.
+        node.object = name.to_string().into();
+        node
     }
 }
 
