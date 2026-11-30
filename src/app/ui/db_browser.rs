@@ -17,6 +17,7 @@ use gpui_component::{
 };
 
 use crate::RefreshDbTree;
+use crate::app::data_model::Output;
 use crate::app::{DbSchemaLoad, PgGuiApp};
 use crate::db_tree::{self, NodeKind};
 
@@ -213,8 +214,8 @@ impl PgGuiApp {
             return menu;
         }
         let menu = if node.kind == NodeKind::Table {
-            let (dialog, copy) = (view.clone(), view.clone());
-            let (dialog_id, copy_id) = (id.clone(), id.clone());
+            let (dialog, draw, copy) = (view.clone(), view.clone(), view.clone());
+            let (dialog_id, draw_id, copy_id) = (id.clone(), id.clone(), id.clone());
             menu.item(
                 PopupMenuItem::new("Data Model\u{2026}").on_click(move |_, window, cx| {
                     dialog.update(cx, |this, cx| {
@@ -223,8 +224,17 @@ impl PgGuiApp {
                 }),
             )
             .item(
+                PopupMenuItem::new("Draw Data Model").on_click(move |_, _, cx| {
+                    draw.update(cx, |this, cx| {
+                        this.quick_data_model(&draw_id, Output::Draw, cx);
+                    });
+                }),
+            )
+            .item(
                 PopupMenuItem::new("Copy Data Model as Mermaid").on_click(move |_, _, cx| {
-                    copy.update(cx, |this, cx| this.copy_data_model(&copy_id, cx));
+                    copy.update(cx, |this, cx| {
+                        this.quick_data_model(&copy_id, Output::Copy, cx);
+                    });
                 }),
             )
             .separator()

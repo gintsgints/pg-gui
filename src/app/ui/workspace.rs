@@ -70,6 +70,7 @@ impl PgGuiApp {
                                 BottomView::Data => self.render_data_view(cx).into_any_element(),
                                 BottomView::Log => self.render_log(cx).into_any_element(),
                                 BottomView::Plan => self.render_plan_view(cx),
+                                BottomView::Model => self.render_model_view(cx),
                             }
                         }),
                 ),

@@ -19,6 +19,7 @@ use gpui_component::{
     v_flex,
 };
 
+use super::data_model::Diagram;
 use super::{BottomView, PgGuiApp, file_mtime};
 use crate::{
     CloseTab, NextTab, PrevTab, Quit, config, db, definitions, highlight, lsp, plan, statement,
@@ -153,6 +154,10 @@ pub(super) struct TabResult {
     /// ancestor rows, the zoomed domain and the way back out from this one
     /// path, so it is the whole zoom state.
     pub(super) plan_focus: Option<FlamePath>,
+    /// The last data model drawn from this tab, shown in the Model view.
+    /// Kept per tab like the plan, and parked with the connection like the
+    /// rest of the output, since it describes that connection's database.
+    pub(super) model: Option<Rc<Diagram>>,
 }
 
 impl TabResult {

@@ -429,7 +429,7 @@ impl PgGuiApp {
     /// definition fetched from the catalog into a tab. Shared by the object
     /// browser and Go to Definition, which name the same objects the same way
     /// (a routine's `object` is its `name(identity arguments)` signature).
-    fn open_object(
+    pub(in crate::app) fn open_object(
         &mut self,
         kind: db_tree::NodeKind,
         schema: &str,

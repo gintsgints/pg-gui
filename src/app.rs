@@ -350,13 +350,14 @@ struct DebugState {
     busy: bool,
 }
 
-/// Which view the bottom panel shows: the returned rows, the message log, or
-/// the last plan's flame graph.
+/// Which view the bottom panel shows: the returned rows, the message log,
+/// the last plan's flame graph, or the last drawn data model.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BottomView {
     Data,
     Log,
     Plan,
+    Model,
 }
 
 /// State of the object browser's top-level schema-list fetch. The three

@@ -1,8 +1,8 @@
-//! Data model export: the tables a table's foreign keys connect it to,
-//! copied as a Mermaid `erDiagram` (see [`crate::data_model`]). The quick
-//! path copies the tables one hop away; the Data Model dialog loads the
-//! foreign-key graph once and lets the user pick the direction, the depth
-//! and which tables to leave out before copying.
+//! Data models: the tables a table's foreign keys connect it to, drawn in
+//! the bottom panel's Model view or copied as a Mermaid `erDiagram` (see
+//! [`crate::data_model`]). The quick paths take the tables one hop away;
+//! the Data Model dialog loads the foreign-key graph once and lets the user
+//! pick the direction, the depth and which tables to leave out first.
 
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -21,21 +21,56 @@ use gpui_component::{
     v_flex,
 };
 
-use crate::app::PgGuiApp;
+use crate::app::{BottomView, PgGuiApp};
+use crate::data_model::layout::{self, Layout, Metrics};
 use crate::data_model::{self, DataModel, Direction, Graph};
 use crate::{db, db_tree};
 
-/// How many foreign-key hops from the chosen table the quick copy reaches,
+/// How many foreign-key hops from the chosen table the quick paths reach,
 /// and where the dialog's depth starts.
 const DEPTH: usize = 1;
 
 /// The dialog's depth choices; the last one is unlimited.
 const DEPTHS: [usize; 6] = [1, 2, 3, 4, 5, usize::MAX];
 
+/// What becomes of a data model once it is read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::app) enum Output {
+    /// Drawn in the active tab's Model view.
+    Draw,
+    /// Copied to the clipboard as Mermaid.
+    Copy,
+}
+
+/// A data model laid out for the Model view.
+pub(in crate::app) struct Diagram {
+    /// `schema.table` of the table it was drawn around.
+    pub(in crate::app) label: String,
+    pub(in crate::app) model: DataModel,
+    pub(in crate::app) layout: Layout,
+    /// The sizes `layout` was computed for, which the boxes are drawn at.
+    pub(in crate::app) metrics: Metrics,
+}
+
+/// The diagram's sizes, from the theme's monospace font.
+fn diagram_metrics(cx: &App) -> Metrics {
+    let font = f32::from(cx.theme().mono_font_size);
+    Metrics {
+        // Monospace advance is close to 0.6 em for the usual coding fonts.
+        char_width: font * 0.62,
+        row_height: font + 6.,
+        header_height: font + 12.,
+        padding: 10.,
+        layer_gap: 90.,
+        box_gap: 24.,
+        min_width: 140.,
+    }
+}
+
 /// What the Data Model dialog has picked so far.
 struct ModelForm {
-    /// The connection the graph was read from, so a copy reads the columns
-    /// from the same database even if the window switches meanwhile.
+    /// The connection the graph was read from, so the columns come from the
+    /// same database even if the window switches meanwhile.
     conn: String,
     /// The foreign-key graph; `None` while it loads.
     graph: Option<Result<Graph, String>>,
@@ -61,21 +96,26 @@ impl ModelForm {
     }
 }
 
-/// Copies the dialog's pick; whether the dialog may close.
-type Confirm = Rc<dyn Fn(&mut App) -> bool>;
+/// Reads the dialog's pick into `Output`; whether the dialog may close.
+type Confirm = Rc<dyn Fn(Output, &mut App) -> bool>;
 
 impl PgGuiApp {
-    /// Copy the data model around the browser's table row `id`, one hop in
-    /// either direction, to the clipboard as Mermaid.
-    pub(in crate::app) fn copy_data_model(&mut self, id: &SharedString, cx: &mut Context<Self>) {
+    /// Draw or copy the data model around the browser's table row `id`, one
+    /// hop in either direction.
+    pub(in crate::app) fn quick_data_model(
+        &mut self,
+        id: &SharedString,
+        output: Output,
+        cx: &mut Context<Self>,
+    ) {
         let Some((schema, table)) = self.db_table(id) else {
             return;
         };
         let conn = self.config.connection_string.clone();
         let label = format!("{schema}.{table}");
-        self.set_status(format!("Reading the data model of {label}…"), cx);
-        Self::copy_model_when(label, cx, move || {
-            let mut catalog = db::Catalog::connect(&conn)?;
+        let load_conn = conn.clone();
+        self.deliver_model(label, output, conn, cx, move || {
+            let mut catalog = db::Catalog::connect(&load_conn)?;
             data_model::load(&mut catalog, &schema, &table, DEPTH)
         });
     }
@@ -132,10 +172,10 @@ impl PgGuiApp {
     ) {
         let app = cx.weak_entity();
         window.open_dialog(cx, move |dialog, _, cx| {
-            // Shared by the Copy button and the dialog's Enter binding.
+            // Shared by the buttons and the dialog's Enter binding (Draw).
             let confirm: Confirm = {
                 let (app, form, label) = (app.clone(), form.clone(), label.clone());
-                Rc::new(move |cx: &mut App| {
+                Rc::new(move |output, cx: &mut App| {
                     let state = form.read(cx);
                     let Some(Ok(graph)) = &state.graph else {
                         return false;
@@ -143,9 +183,9 @@ impl PgGuiApp {
                     let (graph, oids, conn) = (graph.clone(), state.chosen(), state.conn.clone());
                     let label = label.clone();
                     app.update(cx, |this, cx| {
-                        this.set_status(format!("Reading the data model of {label}…"), cx);
-                        Self::copy_model_when(label, cx, move || {
-                            let mut catalog = db::Catalog::connect(&conn)?;
+                        let load_conn = conn.clone();
+                        this.deliver_model(label, output, conn, cx, move || {
+                            let mut catalog = db::Catalog::connect(&load_conn)?;
                             graph.model(&mut catalog, &oids)
                         });
                     })
@@ -157,11 +197,11 @@ impl PgGuiApp {
             let ready = matches!(state.graph, Some(Ok(_)));
             let muted = cx.theme().muted_foreground;
             let heading = |text: &str| div().text_sm().text_color(muted).child(text.to_string());
-            let on_ok = confirm.clone();
+            let (on_ok, copy) = (confirm.clone(), confirm.clone());
             dialog
                 .title(format!("Data model of {label}"))
                 .w(px(520.))
-                .on_ok(move |_, _, cx| on_ok(cx))
+                .on_ok(move |_, _, cx| on_ok(Output::Draw, cx))
                 .child(
                     v_flex()
                         .gap_4()
@@ -199,11 +239,21 @@ impl PgGuiApp {
                                 ))
                                 .child(
                                     Button::new("copy-mermaid")
-                                        .primary()
                                         .label("Copy as Mermaid")
                                         .disabled(!ready)
                                         .on_click(move |_, window, cx| {
-                                            if confirm(cx) {
+                                            if copy(Output::Copy, cx) {
+                                                window.close_dialog(cx);
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    Button::new("draw-model")
+                                        .primary()
+                                        .label("Draw")
+                                        .disabled(!ready)
+                                        .on_click(move |_, window, cx| {
+                                            if confirm(Output::Draw, cx) {
                                                 window.close_dialog(cx);
                                             }
                                         }),
@@ -220,30 +270,77 @@ impl PgGuiApp {
             .map(|node| (node.schema.to_string(), node.object.to_string()))
     }
 
-    /// Run `load` on the background executor, then copy the model it reads
-    /// as Mermaid and report the outcome in the status bar.
-    fn copy_model_when(
+    /// Run `load` (which reads from `conn`) on the background executor, then
+    /// draw or copy the model it reads and report in the status bar. A
+    /// drawing that finishes after the window left `conn` is discarded, since
+    /// the Model view belongs to the connection the tab is on now.
+    fn deliver_model(
+        &mut self,
         label: String,
+        output: Output,
+        conn: String,
         cx: &mut Context<Self>,
         load: impl FnOnce() -> Result<DataModel, String> + Send + 'static,
     ) {
+        self.set_status(format!("Reading the data model of {label}…"), cx);
         cx.spawn(async move |this, cx| {
             let result = cx.background_spawn(async move { load() }).await;
-            this.update(cx, |this, cx| match result {
-                Ok(model) => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(data_model::mermaid(&model)));
-                    let count = model.tables.len();
-                    let tables = if count == 1 { "table" } else { "tables" };
-                    this.set_status(
-                        format!("Copied the data model of {label} as Mermaid ({count} {tables})"),
-                        cx,
-                    );
+            this.update(cx, |this, cx| {
+                let model = match result {
+                    Ok(model) => model,
+                    Err(err) => {
+                        this.set_status(format!("Data model failed: {err}"), cx);
+                        return;
+                    }
+                };
+                let count = model.tables.len();
+                let tables = if count == 1 { "table" } else { "tables" };
+                match output {
+                    Output::Copy => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(data_model::mermaid(
+                            &model,
+                        )));
+                        this.set_status(
+                            format!(
+                                "Copied the data model of {label} as Mermaid ({count} {tables})"
+                            ),
+                            cx,
+                        );
+                    }
+                    Output::Draw if this.config.connection_string != conn => {
+                        this.set_status(
+                            "Data model discarded: the connection changed while it loaded",
+                            cx,
+                        );
+                    }
+                    Output::Draw => {
+                        let status = format!("Drew the data model of {label} ({count} {tables})");
+                        this.show_diagram(label, model, cx);
+                        this.set_status(status, cx);
+                    }
                 }
-                Err(err) => this.set_status(format!("Data model failed: {err}"), cx),
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Lay `model` out and show it in the active tab's Model view.
+    fn show_diagram(&mut self, label: String, model: DataModel, cx: &mut Context<Self>) {
+        let metrics = diagram_metrics(cx);
+        let layout = layout::layout(&model, &metrics);
+        let active = self.active_tab;
+        let Some(tab) = self.tabs.get_mut(active) else {
+            return;
+        };
+        tab.result.model = Some(Rc::new(Diagram {
+            label,
+            model,
+            layout,
+            metrics,
+        }));
+        self.reveal_bottom_view(BottomView::Model, cx);
+        cx.notify();
     }
 }
 

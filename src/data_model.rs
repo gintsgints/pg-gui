@@ -9,6 +9,8 @@
 //! tables finally chosen have their columns read ([`Graph::model`]), again in
 //! one query.
 
+pub mod layout;
+
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
@@ -51,6 +53,8 @@ pub struct ForeignKey {
     /// The referencing columns' `attnum`s, in key order.
     pub child_columns: Vec<i16>,
     pub parent: u32,
+    /// The referenced columns' `attnum`s, aligned with `child_columns`.
+    pub parent_columns: Vec<i16>,
     /// The referencing columns are exactly a unique key of the child, so each
     /// parent row has at most one child row.
     pub unique: bool,
@@ -215,7 +219,7 @@ fn load_foreign_keys(catalog: &mut Catalog) -> Result<Vec<ForeignKey>, String> {
     // entries are the key (the rest are INCLUDE columns). A key of the same
     // size that contains every referencing column is exactly that set.
     let rows = catalog.rows(
-        "SELECT con.conname, con.conrelid, con.confrelid, con.conkey, \
+        "SELECT con.conname, con.conrelid, con.confrelid, con.conkey, con.confkey, \
                 EXISTS (SELECT 1 FROM pg_catalog.pg_index i \
                         WHERE i.indrelid = con.conrelid AND i.indisunique \
                           AND i.indpred IS NULL \
@@ -232,7 +236,8 @@ fn load_foreign_keys(catalog: &mut Catalog) -> Result<Vec<ForeignKey>, String> {
             child: number(row, 1),
             child_columns: int_array(row.get(3).unwrap_or_default()),
             parent: number(row, 2),
-            unique: row.get(4) == Some("t"),
+            parent_columns: int_array(row.get(4).unwrap_or_default()),
+            unique: row.get(5) == Some("t"),
         })
         .collect())
 }
@@ -433,6 +438,7 @@ mod tests {
             child,
             child_columns: child_columns.to_vec(),
             parent,
+            parent_columns: vec![1],
             unique: false,
         }
     }

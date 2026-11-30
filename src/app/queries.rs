@@ -739,7 +739,7 @@ impl PgGuiApp {
 
     /// Switch the bottom panel to `view` and open the panel (cmd-3) if it is
     /// closed, so a run's output is never produced into a hidden panel.
-    fn reveal_bottom_view(&mut self, view: BottomView, cx: &mut Context<Self>) {
+    pub(in crate::app) fn reveal_bottom_view(&mut self, view: BottomView, cx: &mut Context<Self>) {
         self.bottom_view = view;
         if !self.config.results_panel_visible {
             self.config.results_panel_visible = true;

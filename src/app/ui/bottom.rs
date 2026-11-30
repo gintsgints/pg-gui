@@ -20,7 +20,7 @@ use crate::plan;
 impl PgGuiApp {
     /// A small outline button that switches the bottom panel to `view`. The
     /// icon is a text glyph, like the rest of the app's small controls.
-    fn bottom_view_button(
+    pub(in crate::app) fn bottom_view_button(
         view: BottomView,
         glyph: &'static str,
         tooltip: &'static str,
@@ -42,7 +42,10 @@ impl PgGuiApp {
 
     /// The Plan switch button, present only once the tab holds a plan — the
     /// view has nothing to show before the first `EXPLAIN`.
-    fn plan_view_button(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+    pub(in crate::app) fn plan_view_button(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
         self.tabs
             .get(self.active_tab)?
             .result
@@ -54,6 +57,28 @@ impl PgGuiApp {
                     "🔥",
                     "Show plan",
                     "bottom-view-plan",
+                    cx,
+                )
+            })
+    }
+
+    /// The Model switch button, present only once the tab holds a drawn
+    /// data model.
+    pub(in crate::app) fn model_view_button(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        self.tabs
+            .get(self.active_tab)?
+            .result
+            .model
+            .as_ref()
+            .map(|_| {
+                Self::bottom_view_button(
+                    BottomView::Model,
+                    "⇄",
+                    "Show data model",
+                    "bottom-view-model",
                     cx,
                 )
             })
@@ -129,6 +154,7 @@ impl PgGuiApp {
                     .children(self.render_row_selection_count(cx))
                     .child(div().flex_1())
                     .children(self.plan_view_button(cx))
+                    .children(self.model_view_button(cx))
                     // The Log switch stays visible so the log is always one
                     // click away, even before a run produced any messages.
                     .child(Self::bottom_view_button(
@@ -259,6 +285,7 @@ impl PgGuiApp {
                     )
                     .child(div().flex_1())
                     .children(self.plan_view_button(cx))
+                    .children(self.model_view_button(cx))
                     // The Data switch stays visible so the table is always one
                     // click away, even when the last run returned no rows.
                     .child(Self::bottom_view_button(
@@ -291,7 +318,7 @@ impl PgGuiApp {
                         .text_color(cx.theme().muted_foreground)
                         .child("No plan yet — cmd-e explains the statement at the cursor."),
                 )
-                .child(Self::render_plan_footer(None, cx))
+                .child(self.render_plan_footer(None, cx))
                 .into_any_element();
         };
 
@@ -330,7 +357,7 @@ impl PgGuiApp {
                     ),
             )
             .child(Self::render_plan_chart(plan, focus.clone(), cx))
-            .child(Self::render_plan_footer(Some(focus.is_some()), cx))
+            .child(self.render_plan_footer(Some(focus.is_some()), cx))
             .into_any_element()
     }
 
@@ -372,6 +399,7 @@ impl PgGuiApp {
     /// plus — once there is a plan to zoom — the way out of a zoom. `zoomed`
     /// is `None` before the first `EXPLAIN`, when there is nothing to reset.
     fn render_plan_footer(
+        &self,
         zoomed: Option<bool>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -393,6 +421,7 @@ impl PgGuiApp {
                     }))
             }))
             .child(div().flex_1())
+            .children(self.model_view_button(cx))
             .child(Self::bottom_view_button(
                 BottomView::Data,
                 "▦",

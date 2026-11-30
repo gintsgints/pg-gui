@@ -2,6 +2,7 @@
 
 mod bottom;
 pub(in crate::app) mod chrome;
+mod data_model;
 mod db_browser;
 mod debugger;
 mod files;
