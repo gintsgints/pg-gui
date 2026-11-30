@@ -240,7 +240,7 @@ impl PgGuiApp {
         let text = {
             let table = self.results.read(cx);
             let delegate = table.delegate();
-            let cols = delegate.columns_count(cx);
+            let cols = delegate.value_columns();
             let rows = delegate.rows_count(cx);
             if let Some(text) = delegate.selected_rows_text() {
                 Some(text)
@@ -248,8 +248,7 @@ impl PgGuiApp {
                 Some(delegate.cell_text(row_ix, col_ix, cx))
             } else if let Some(row_ix) = table.selected_row() {
                 Some(
-                    (0..cols)
-                        .map(|col_ix| delegate.cell_text(row_ix, col_ix, cx))
+                    cols.map(|col_ix| delegate.cell_text(row_ix, col_ix, cx))
                         .collect::<Vec<_>>()
                         .join("\t"),
                 )

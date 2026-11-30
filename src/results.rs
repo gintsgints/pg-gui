@@ -40,6 +40,11 @@ const MEASURE_CHARS: usize = 120;
 const PREFETCH_ROWS: usize = 50;
 /// What a SQL NULL renders (and therefore measures) as.
 const NULL_TEXT: &str = "NULL";
+/// Header of the row-number column.
+const ROW_NUMBER_TEXT: &str = "#";
+/// The row-number column's index in the grid: pinned to the left edge,
+/// before every column of the result set.
+const ROW_NUMBER_COL: usize = 0;
 
 /// Measures cell text in the font a table cell draws with.
 ///
@@ -134,7 +139,11 @@ pub struct MoreRows {
 /// grid, which grows as the cursor behind it is read on.
 #[derive(Default)]
 pub struct ResultsDelegate {
+    /// The result set's own columns; the grid draws them after
+    /// [`ROW_NUMBER_COL`], so a grid column index is one past these.
     columns: Vec<Column>,
+    /// The row-number column, sized to the largest number it shows.
+    row_numbers: Column,
     /// Each column's measured content width, kept apart from the width
     /// it draws at so stretching stays idempotent and reversible.
     fitted: Vec<Pixels>,
@@ -174,6 +183,22 @@ impl ResultsDelegate {
         self.measure_columns(false, cx);
     }
 
+    /// Fit the row-number column to the widest number it shows, i.e. to
+    /// the digit count of the last row's number.
+    fn measure_row_numbers(&mut self, metrics: &mut CellMetrics, cx: &App) {
+        let digits = self.rows.len().max(1).to_string().len();
+        let width = metrics
+            .text_width(&"0".repeat(digits), cx)
+            .max(metrics.text_width(ROW_NUMBER_TEXT, cx));
+        self.row_numbers = Column::new("row-number", ROW_NUMBER_TEXT)
+            .fixed_left()
+            .text_right()
+            .selectable(false)
+            .resizable(false)
+            .movable(false)
+            .width(width + CELL_PADDING);
+    }
+
     /// Append a fetched batch to the end of the current result set; the
     /// scroll position stays where the user has it.
     pub fn append_rows(&mut self, rows: Vec<Vec<Option<String>>>, cx: &App) {
@@ -183,6 +208,8 @@ impl ResultsDelegate {
         self.rows.extend(rows);
         if undersampled {
             self.measure_columns(true, cx);
+        } else {
+            self.measure_row_numbers(&mut CellMetrics::new(cx), cx);
         }
     }
 
@@ -203,6 +230,7 @@ impl ResultsDelegate {
                 }
             })
             .collect();
+        self.measure_row_numbers(&mut metrics, cx);
         self.apply_widths();
     }
 
@@ -327,9 +355,17 @@ impl ResultsDelegate {
         )
     }
 
-    /// The value of a cell, `None` for a SQL NULL (or a
-    /// row/column outside the result set).
+    /// The grid's columns that hold the result set's values, i.e. all but
+    /// the row-number column.
+    pub fn value_columns(&self) -> std::ops::Range<usize> {
+        ROW_NUMBER_COL + 1..ROW_NUMBER_COL + 1 + self.columns.len()
+    }
+
+    /// The value of the cell at grid column `col_ix`, `None` for a SQL
+    /// NULL (or a row/column outside the result set, the row-number
+    /// column included).
     fn cell_value(&self, row_ix: usize, col_ix: usize) -> Option<String> {
+        let col_ix = col_ix.checked_sub(ROW_NUMBER_COL + 1)?;
         self.rows
             .get(row_ix)
             .and_then(|r| r.get(col_ix))
@@ -339,8 +375,14 @@ impl ResultsDelegate {
 }
 
 impl TableDelegate for ResultsDelegate {
+    /// The result set's columns plus the row numbers, which a set with no
+    /// columns (nothing run yet, or a command) leaves out with the rest.
     fn columns_count(&self, _: &App) -> usize {
-        self.columns.len()
+        if self.columns.is_empty() {
+            0
+        } else {
+            self.columns.len() + 1
+        }
     }
 
     fn rows_count(&self, _: &App) -> usize {
@@ -348,7 +390,11 @@ impl TableDelegate for ResultsDelegate {
     }
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
-        self.columns[col_ix].clone()
+        if col_ix == ROW_NUMBER_COL {
+            self.row_numbers.clone()
+        } else {
+            self.columns[col_ix - 1].clone()
+        }
     }
 
     /// A click on the header's top-left corner — the row-header column's
@@ -402,6 +448,11 @@ impl TableDelegate for ResultsDelegate {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        if col_ix == ROW_NUMBER_COL {
+            return div()
+                .text_color(cx.theme().muted_foreground)
+                .child((row_ix + 1).to_string());
+        }
         match self.cell_value(row_ix, col_ix) {
             Some(v) => div().child(v),
             None => div().text_color(cx.theme().muted_foreground).child("NULL"),
@@ -467,6 +518,16 @@ mod tests {
         assert_eq!(selected(&delegate), [4]);
         delegate.click_row(0, RowClick::Plain);
         assert_eq!(selected(&delegate), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn row_numbers_come_before_the_values() {
+        let mut delegate = delegate(3);
+        delegate.columns = vec![Column::new("a", "a"), Column::new("b", "b")];
+        assert_eq!(delegate.value_columns(), 1..3);
+        assert_eq!(delegate.cell_value(2, ROW_NUMBER_COL), None);
+        assert_eq!(delegate.cell_value(2, 1).as_deref(), Some("2"));
+        assert_eq!(delegate.cell_value(2, 2), None);
     }
 
     #[test]
