@@ -14,10 +14,12 @@
 //! the connection, and switching away and back keep it (issue #37). Only the
 //! close scenario needs the database, for a run long enough to close under.
 //!
-//! The cursor scenario seeds a small `fetch_size` so a short
-//! `generate_series` takes several batches, and scrolls the grid with
+//! The cursor scenarios seed a small `fetch_size` so a short
+//! `generate_series` takes several batches. One scrolls the grid with
 //! `PageDown`, which moves the cell selection and the view with it, so the
-//! grid prefetches as it nears its last row.
+//! grid prefetches as it nears its last row; the other leaves the grid at
+//! its top and clicks Fetch more, found by its label through
+//! [`App::click_text`] since the button has no shortcut.
 //!
 //! Each launch goes through [`App::launch_for_results`], which pins the
 //! layout so the grid's rows and the log's lines sit at known offsets.
@@ -309,6 +311,43 @@ fn grid_prefetches_while_scrolling() {
         }
         app.send_keys(&[Mod::Cmd], 'a');
     });
+
+    app.quit();
+}
+
+/// Whether `text` is the label of the Fetch more button under the grid.
+fn is_fetch_more(text: &str) -> bool {
+    text.trim().eq_ignore_ascii_case("fetch more")
+}
+
+#[test]
+fn grid_fetch_more_appends_rows() {
+    // 250 rows 100 at a time, and the grid is never scrolled, so it stays
+    // far from the 50 rows short of its end at which it prefetches: every
+    // batch past the first comes from the button.
+    let Some(mut app) = launch_series("results::grid_fetch_more_appends_rows", 250, 100) else {
+        return;
+    };
+
+    expect_rows_to(&mut app, 100);
+
+    // The button has no shortcut and no fixed place, so it is found by its
+    // label. Each click appends one batch to the same grid.
+    app.click_text("the Fetch more button", is_fetch_more);
+    expect_rows_to(&mut app, 200);
+
+    app.click_text("the Fetch more button", is_fetch_more);
+    expect_rows_to(&mut app, 250);
+
+    // The short batch drained the cursor, so the button goes away.
+    let deadline = Instant::now() + harness::DB_TIMEOUT;
+    while app.find_text(is_fetch_more).is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "Fetch more still shown after the cursor drained"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
 
     app.quit();
 }

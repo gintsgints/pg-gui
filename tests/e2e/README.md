@@ -315,11 +315,13 @@ because clearing the selection puts the table back in row mode, and in row mode
 Right moves a column selection. Nothing says when the rows have arrived, so each copy repeats its
 whole attempt until the clipboard matches (`copy_until`).
 
-The cursor scenario launches through `App::launch_for_results_with`, which
-seeds a small `fetch_size` on top of the same layout, and runs a one-column
-`generate_series`. It scrolls the grid with PageDown (`Key::PageDown`), which
-moves the cell selection a screenful at a time and the view with it; what the
-grid holds in all is read off cmd-a and cmd-c.
+The cursor scenarios launch through `App::launch_for_results_with`, which
+seeds a small `fetch_size` on top of the same layout, and run a one-column
+`generate_series`. One scrolls the grid with PageDown (`Key::PageDown`), which
+moves the cell selection a screenful at a time and the view with it; the other
+clicks the Fetch more button under the grid, which has no shortcut and is
+found by its label (`App::click_text`, the same text recognition the status
+bar is read with). What the grid holds in all is read off cmd-a and cmd-c.
 
 | Test | What it checks |
 |---|---|
@@ -327,6 +329,7 @@ grid holds in all is read off cmd-a and cmd-c.
 | `grid_select_all_copies_every_row` | cmd-a in the grid selects every row and cmd-c copies them as tab-separated lines; Escape drops that selection, so the next cmd-c leaves the rows off the clipboard. |
 | `grid_shift_and_cmd_click_select_rows` | A click then a shift-click selects a range of rows; cmd-click toggles one row out and another in, and the copy keeps result-set order. |
 | `grid_prefetches_while_scrolling` | 300 rows fetched 100 at a time: the grid holds only the first batch until it is scrolled, and paging down within 50 rows of its end prefetches each next batch into the same grid until all 300 rows are there. |
+| `grid_fetch_more_appends_rows` | 250 rows fetched 100 at a time, never scrolled: each Fetch more click appends one batch to the grid (100, 200, 250), and once the short last batch drains the cursor the button goes away. |
 | `log_shows_failed_run_and_copies` | No database needed: a run against the seeded dead connection fails, the panel switches to the log, and a mouse sweep plus cmd-c copies the `Connection refused` line. |
 | `log_shows_server_notices` | A `DO` block raising a notice and a warning returns no rows, so the panel shows the log by itself; both messages are there, in the order raised. |
 
