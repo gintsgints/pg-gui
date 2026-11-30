@@ -137,6 +137,87 @@ pub fn layout(model: &DataModel, metrics: &Metrics) -> Layout {
     Layout { boxes, edges }
 }
 
+/// Length of a line's end markers (the crow's foot and the bars).
+pub const MARKER: f32 = 10.;
+
+impl Edge {
+    /// The two control points of the cubic curve from `from` to `to`: each
+    /// end heads straight out of its side, further the further apart the
+    /// ends are, so a loop back into the same side still bulges out.
+    #[must_use]
+    pub fn controls(&self) -> ((f32, f32), (f32, f32)) {
+        let reach = ((self.to.0 - self.from.0).abs() / 2.).max(40.);
+        (
+            (self.from.0 + self.from_side.sign() * reach, self.from.1),
+            (self.to.0 + self.to_side.sign() * reach, self.to.1),
+        )
+    }
+
+    /// The end markers as line segments: a crow's foot at the child end
+    /// when the parent can have many children (a bar there otherwise), and
+    /// a bar at the parent end.
+    #[must_use]
+    pub fn marks(&self) -> Vec<((f32, f32), (f32, f32))> {
+        let bar = |(x, y): (f32, f32), side: Side| {
+            let x = x + side.sign() * MARKER * 0.7;
+            ((x, y - MARKER / 2.), (x, y + MARKER / 2.))
+        };
+        let mut marks = Vec::with_capacity(4);
+        if self.many {
+            let (x, y) = self.from;
+            let tip = (x + self.from_side.sign() * MARKER, y);
+            for dy in [-MARKER / 2., 0., MARKER / 2.] {
+                marks.push((tip, (x, y + dy)));
+            }
+        } else {
+            marks.push(bar(self.from, self.from_side));
+        }
+        marks.push(bar(self.to, self.to_side));
+        marks
+    }
+}
+
+/// A box of `dimensions` beside `anchor` on `side`, a `gap` away, level
+/// with its top or pushed down until it overlaps none of `occupied`.
+#[must_use]
+pub fn place_beside(
+    anchor: Rect,
+    side: Side,
+    dimensions: (f32, f32),
+    occupied: &[Rect],
+    gap: f32,
+) -> Rect {
+    let x = match side {
+        Side::Left => anchor.x - gap - dimensions.0,
+        Side::Right => anchor.x + anchor.w + gap,
+    };
+    let mut rect = Rect {
+        x,
+        y: anchor.y,
+        w: dimensions.0,
+        h: dimensions.1,
+    };
+    // Each step clears the lowest box it overlaps, so this ends.
+    while let Some(bottom) = occupied
+        .iter()
+        .filter(|o| overlaps(**o, rect, gap))
+        .map(|o| o.y + o.h)
+        .reduce(f32::max)
+    {
+        rect.y = bottom + gap;
+    }
+    rect
+}
+
+/// Whether `a` and `b` come within `gap / 2` of each other.
+fn overlaps(a: Rect, b: Rect, gap: f32) -> bool {
+    let margin = gap / 2.;
+    a.x < b.x + b.w + margin
+        && b.x < a.x + a.w + margin
+        && a.y < b.y + b.h + margin
+        && b.y < a.y + a.h + margin
+}
+
 /// One line per foreign key of `model` between `boxes` (aligned with its
 /// tables), from geometry alone so it can be re-run as boxes are dragged.
 /// A line leaves and enters by the sides that face each other; when the
@@ -360,8 +441,14 @@ fn order_layers(layers: &mut [Vec<usize>], links: &[(usize, usize)]) {
 }
 
 /// A box wide enough for its header and its widest `name  type  PK` row.
+/// The size of `table`'s box.
+#[must_use]
+pub fn box_size(table: &Table, metrics: &Metrics) -> (f32, f32) {
+    (box_width(table, metrics), box_height(table, metrics))
+}
+
 fn box_width(table: &Table, metrics: &Metrics) -> f32 {
-    let header = table.name.chars().count();
+    let header = table.name.chars().count() + EXPAND_CHARS;
     let row = table
         .columns
         .iter()
@@ -370,6 +457,10 @@ fn box_width(table: &Table, metrics: &Metrics) -> f32 {
         .unwrap_or_default();
     count(header.max(row)) * metrics.char_width + 2. * metrics.padding
 }
+
+/// Characters the header reserves beyond the name, for the "+N" that adds
+/// the table's undrawn neighbours.
+pub const EXPAND_CHARS: usize = 4;
 
 /// Characters a row reserves beyond its name and type: the gap between the
 /// two and the key marker column.
@@ -539,6 +630,7 @@ mod tests {
         };
         let layout = layout(&model, &METRICS);
         let chars = "a_rather_long_column_name".len() + "integer".len() + KEY_CHARS;
+        assert!(chars > 1 + EXPAND_CHARS);
         assert_eq!(layout.boxes[0].w, count(chars) * 8. + 20.);
     }
 
@@ -555,6 +647,20 @@ mod tests {
         boxes[1].x = boxes[0].x;
         let edge = edges(&model, &boxes, &METRICS)[0];
         assert_eq!((edge.from_side, edge.to_side), (Side::Right, Side::Right));
+    }
+
+    #[test]
+    fn a_placed_box_sits_beside_its_anchor_clear_of_others() {
+        let rect = |x, y, w, h| Rect { x, y, w, h };
+        let anchor = rect(100., 100., 80., 60.);
+        let placed = place_beside(anchor, Side::Right, (50., 40.), &[anchor], 20.);
+        assert_eq!(placed, rect(200., 100., 50., 40.));
+        let placed = place_beside(anchor, Side::Left, (50., 40.), &[anchor], 20.);
+        assert_eq!(placed, rect(30., 100., 50., 40.));
+        // Something already there pushes it down past it.
+        let taken = [anchor, rect(200., 90., 50., 100.)];
+        let placed = place_beside(anchor, Side::Right, (50., 40.), &taken, 20.);
+        assert_eq!(placed, rect(200., 210., 50., 40.));
     }
 
     #[test]

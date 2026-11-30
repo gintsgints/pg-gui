@@ -19,15 +19,11 @@ use gpui::{
 };
 use gpui_component::{ActiveTheme as _, Sizable as _, button::Button, h_flex, v_flex};
 
-use crate::app::data_model::{Diagram, Drag};
+use crate::app::data_model::{Diagram, Drag, Hit};
 use crate::app::{BottomView, PgGuiApp};
-use crate::data_model::layout::{Edge, Rect, Side, Viewport};
+use crate::data_model::layout::{Edge, Rect, Viewport};
 use crate::data_model::{Table, mermaid};
 use crate::db_tree::NodeKind;
-
-/// Length of a line's end markers (the crow's foot and the bar), in
-/// diagram pixels.
-const MARKER: f32 = 10.;
 
 /// Zoom step of the footer's buttons.
 const ZOOM_STEP: f32 = 1.25;
@@ -157,7 +153,15 @@ impl PgGuiApp {
             .flex_none()
             .bg(if seed { theme.accent } else { theme.secondary })
             .font_weight(gpui::FontWeight::SEMIBOLD)
-            .child(div().truncate().child(table.name.clone()));
+            .child(div().flex_1().truncate().child(table.name.clone()))
+            .children((!diagram.undrawn[ix].is_empty()).then(|| {
+                div()
+                    .flex_none()
+                    .w(scaled(diagram.expand_width() - metrics.padding))
+                    .text_right()
+                    .text_color(theme.primary)
+                    .child(format!("+{}", diagram.undrawn[ix].len()))
+            }));
         let rows = table.columns.iter().map(|column| {
             let marker = match (column.primary, referencing.contains(&column.attnum)) {
                 (true, true) => "PK FK",
@@ -204,6 +208,41 @@ impl PgGuiApp {
             .children(rows)
     }
 
+    /// The footer's ways out of the app: an SVG file of the model as it is
+    /// arranged, and Mermaid text on the clipboard.
+    fn render_model_exports(
+        diagram: &Rc<Diagram>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let (svg, text) = (diagram.clone(), diagram.clone());
+        h_flex()
+            .gap_2()
+            .child(
+                button(
+                    "model-export-svg",
+                    "Export SVG…",
+                    "Save the model, as arranged, to an SVG file",
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.export_diagram_svg(&svg, window, cx);
+                })),
+            )
+            .child(
+                button(
+                    "model-copy-mermaid",
+                    "Copy as Mermaid",
+                    "Copy the model as a Mermaid erDiagram",
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(mermaid(&text.model)));
+                    this.set_status(
+                        format!("Copied the data model of {} as Mermaid", text.label),
+                        cx,
+                    );
+                })),
+            )
+    }
+
     /// The Model view's bottom row: the zoom and layout controls and Copy as
     /// Mermaid once there is a model, then the switches to the other views.
     fn render_model_footer(
@@ -211,13 +250,6 @@ impl PgGuiApp {
         diagram: Option<&Rc<Diagram>>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let button = |id: &'static str, label: &'static str, tooltip: &'static str| {
-            Button::new(id)
-                .outline()
-                .small()
-                .label(label)
-                .tooltip(tooltip)
-        };
         let controls = diagram.map(|diagram| {
             let (out, into, fit, reset) = (
                 diagram.clone(),
@@ -264,23 +296,7 @@ impl PgGuiApp {
                         window.refresh();
                     }),
                 )
-                .child({
-                    let diagram = diagram.clone();
-                    button(
-                        "model-copy-mermaid",
-                        "Copy as Mermaid",
-                        "Copy the model as a Mermaid erDiagram",
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(mermaid(
-                            &diagram.model,
-                        )));
-                        this.set_status(
-                            format!("Copied the data model of {} as Mermaid", diagram.label),
-                            cx,
-                        );
-                    }))
-                })
+                .child(Self::render_model_exports(diagram, cx))
         });
         h_flex()
             .gap_2()
@@ -304,6 +320,15 @@ impl PgGuiApp {
     }
 }
 
+/// A small outline button of the Model view's footer.
+fn button(id: &'static str, label: &'static str, tooltip: &'static str) -> Button {
+    Button::new(id)
+        .outline()
+        .small()
+        .label(label)
+        .tooltip(tooltip)
+}
+
 /// `position` relative to the pane at `origin`, in plain pixels.
 fn relative(position: Point<Pixels>, origin: Point<Pixels>) -> (f32, f32) {
     let at = position - origin;
@@ -311,13 +336,13 @@ fn relative(position: Point<Pixels>, origin: Point<Pixels>) -> (f32, f32) {
 }
 
 /// A grabbing hand while dragging, a pointer over a header (which opens the
-/// table), an open hand elsewhere on the pane.
+/// table, or on its "+N" adds its neighbours), an open hand elsewhere.
 fn set_cursor(diagram: &Diagram, hitbox: &Hitbox, origin: Point<Pixels>, window: &mut Window) {
     let style = if diagram.view.borrow().drag.is_some() {
         CursorStyle::ClosedHand
     } else if diagram
         .table_at(relative(window.mouse_position(), origin))
-        .is_some_and(|(_, header)| header)
+        .is_some_and(|(_, hit)| hit != Hit::Body)
     {
         CursorStyle::PointingHand
     } else {
@@ -365,11 +390,22 @@ fn listen(
                 return;
             }
             let dragging = matches!(diagram.view.borrow().drag, Some(Drag::Table { .. }));
-            if let Some(ix) = diagram.release() {
+            if let Some((ix, hit)) = diagram.release() {
                 let table = &diagram.model.tables[ix];
                 let (schema, name) = (table.schema.clone(), table.name.clone());
                 app.update(cx, |this, cx| {
-                    this.open_object(NodeKind::TableDefinition, &schema, &name, &name, window, cx);
+                    if hit == Hit::Expand {
+                        this.expand_diagram(&diagram, ix, cx);
+                    } else {
+                        this.open_object(
+                            NodeKind::TableDefinition,
+                            &schema,
+                            &name,
+                            &name,
+                            window,
+                            cx,
+                        );
+                    }
                 })
                 .ok();
             } else if dragging {
@@ -407,11 +443,8 @@ fn listen(
     });
 }
 
-/// One foreign key's line, in pane pixels: a curve leaving the child box's
-/// referencing row and entering the parent box's referenced row, each end
-/// heading straight out of its side; a crow's foot at the child end when
-/// the parent can have many children, a bar there otherwise, and a bar at
-/// the parent end.
+/// One foreign key's line, in pane pixels: the curve and the end marks
+/// [`Edge`] works out, which the SVG export draws too.
 fn paint_edge(
     edge: &Edge,
     viewport: Viewport,
@@ -423,46 +456,19 @@ fn paint_edge(
         let (x, y) = viewport.to_screen(p);
         origin + point(px(x), px(y))
     };
-    let (from, to) = (edge.from, edge.to);
-    let (out_from, out_to) = (edge.from_side.sign(), edge.to_side.sign());
-    let reach = ((to.0 - from.0).abs() / 2.).max(40.);
-
+    let (a, b) = edge.controls();
     let mut curve = PathBuilder::stroke(px(1.5));
-    curve.move_to(at(from));
-    curve.cubic_bezier_to(
-        at(to),
-        at((from.0 + out_from * reach, from.1)),
-        at((to.0 + out_to * reach, to.1)),
-    );
+    curve.move_to(at(edge.from));
+    curve.cubic_bezier_to(at(edge.to), at(a), at(b));
     if let Ok(path) = curve.build() {
         window.paint_path(path, color);
     }
-
     let mut marks = PathBuilder::stroke(px(1.5));
-    if edge.many {
-        // Three prongs meeting a marker's length out from the box.
-        let tip = (from.0 + out_from * MARKER, from.1);
-        for dy in [-MARKER / 2., 0., MARKER / 2.] {
-            marks.move_to(at(tip));
-            marks.line_to(at((from.0, from.1 + dy)));
-        }
-    } else {
-        bar(&mut marks, from, edge.from_side, at);
+    for (p, q) in edge.marks() {
+        marks.move_to(at(p));
+        marks.line_to(at(q));
     }
-    bar(&mut marks, to, edge.to_side, at);
     if let Ok(path) = marks.build() {
         window.paint_path(path, color);
     }
-}
-
-/// A short bar across the line, a little way out from the box at `end`.
-fn bar(
-    marks: &mut PathBuilder,
-    end: (f32, f32),
-    side: Side,
-    at: impl Fn((f32, f32)) -> Point<Pixels>,
-) {
-    let x = end.0 + side.sign() * MARKER * 0.7;
-    marks.move_to(at((x, end.1 - MARKER / 2.)));
-    marks.line_to(at((x, end.1 + MARKER / 2.)));
 }

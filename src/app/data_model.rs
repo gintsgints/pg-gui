@@ -47,7 +47,16 @@ pub(in crate::app) enum Output {
 pub(in crate::app) struct Diagram {
     /// `schema.table` of the table it was drawn around.
     pub(in crate::app) label: String,
+    /// The connection the model was read from, which growing it reads from
+    /// too.
+    pub(in crate::app) conn: String,
+    /// The whole foreign-key graph, so a table's undrawn neighbours are
+    /// known without a round trip.
+    pub(in crate::app) graph: Graph,
     pub(in crate::app) model: DataModel,
+    /// Per table, the neighbours the graph has that are not drawn — what its
+    /// header's "+N" adds.
+    pub(in crate::app) undrawn: Vec<Vec<u32>>,
     /// The sizes the layout was computed for, which the boxes are drawn at.
     pub(in crate::app) metrics: Metrics,
     /// Where the boxes are now and how the pane shows them. Behind a
@@ -78,48 +87,161 @@ pub(in crate::app) enum Drag {
     /// On the background: moves the viewport.
     Pan { start: (f32, f32), pan: (f32, f32) },
     /// On a table: moves its box. A press on the header that never moved is
-    /// a click, which opens the table's definition.
+    /// a click, which opens the table's definition or, on its "+N", adds
+    /// its undrawn neighbours.
     Table {
         ix: usize,
-        header: bool,
+        hit: Hit,
         start: (f32, f32),
         origin: (f32, f32),
         moved: bool,
     },
 }
 
+/// Which part of a table's box the pointer is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) enum Hit {
+    /// The header's "+N".
+    Expand,
+    /// The rest of the header.
+    Header,
+    Body,
+}
+
 /// How far the pointer may travel, in pixels, before a press is a drag.
 const CLICK_SLOP: f32 = 3.;
 
 impl Diagram {
-    fn new(label: String, model: DataModel, metrics: Metrics) -> Self {
+    fn new(label: String, conn: String, graph: Graph, model: DataModel, metrics: Metrics) -> Self {
         let layout = layout::layout(&model, &metrics);
-        Self {
+        Self::with_boxes(
             label,
+            conn,
+            graph,
             model,
             metrics,
+            layout.boxes,
+            Viewport::default(),
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)] // the parts of a diagram, all needed
+    fn with_boxes(
+        label: String,
+        conn: String,
+        graph: Graph,
+        model: DataModel,
+        metrics: Metrics,
+        boxes: Vec<Rect>,
+        viewport: Viewport,
+        fit_pending: bool,
+    ) -> Self {
+        let drawn: HashSet<u32> = model.tables.iter().map(|t| t.oid).collect();
+        let undrawn = model
+            .tables
+            .iter()
+            .map(|t| {
+                graph
+                    .neighbours(t.oid)
+                    .into_iter()
+                    .filter(|oid| !drawn.contains(oid))
+                    .collect()
+            })
+            .collect();
+        let edges = layout::edges(&model, &boxes, &metrics);
+        Self {
+            label,
+            conn,
+            graph,
+            model,
+            undrawn,
+            metrics,
             view: Rc::new(RefCell::new(DiagramView {
-                boxes: layout.boxes,
-                edges: layout.edges,
-                viewport: Viewport::default(),
+                boxes,
+                edges,
+                viewport,
                 pane: Bounds::default(),
-                fit_pending: true,
+                fit_pending,
                 drag: None,
             })),
         }
     }
 
+    /// This diagram with `model` — a superset of its own — drawn instead:
+    /// the tables already drawn stay where they are, and the new ones go
+    /// beside table `anchor`, to its left when it references them and to
+    /// its right when they reference it, like the first layout.
+    pub(in crate::app) fn grown(&self, model: DataModel, anchor: usize) -> Self {
+        let view = self.view.borrow();
+        let anchor_oid = self.model.tables[anchor].oid;
+        let anchor_box = view.boxes[anchor];
+        let mut boxes: Vec<Option<Rect>> = model
+            .tables
+            .iter()
+            .map(|t| {
+                self.model
+                    .tables
+                    .iter()
+                    .position(|old| old.oid == t.oid)
+                    .map(|old| view.boxes[old])
+            })
+            .collect();
+        for (ix, table) in model.tables.iter().enumerate() {
+            if boxes[ix].is_some() {
+                continue;
+            }
+            let side = if self.graph.references(anchor_oid, table.oid) {
+                layout::Side::Left
+            } else {
+                layout::Side::Right
+            };
+            let occupied: Vec<Rect> = boxes.iter().flatten().copied().collect();
+            boxes[ix] = Some(layout::place_beside(
+                anchor_box,
+                side,
+                layout::box_size(table, &self.metrics),
+                &occupied,
+                self.metrics.box_gap,
+            ));
+        }
+        Self::with_boxes(
+            self.label.clone(),
+            self.conn.clone(),
+            self.graph.clone(),
+            model,
+            self.metrics,
+            boxes.into_iter().flatten().collect(),
+            view.viewport,
+            false,
+        )
+    }
+
     /// The table whose box is under the pane point `at`, topmost first, and
-    /// whether `at` is on its header.
-    pub(in crate::app) fn table_at(&self, at: (f32, f32)) -> Option<(usize, bool)> {
+    /// which part of it.
+    pub(in crate::app) fn table_at(&self, at: (f32, f32)) -> Option<(usize, Hit)> {
         let view = self.view.borrow();
         let (x, y) = view.viewport.to_diagram(at);
-        view.boxes
+        let (ix, b) = view
+            .boxes
             .iter()
             .enumerate()
             .rev()
-            .find(|(_, b)| x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h)
-            .map(|(ix, b)| (ix, y - b.y <= self.metrics.header_height))
+            .find(|(_, b)| x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h)?;
+        let hit = if y - b.y > self.metrics.header_height {
+            Hit::Body
+        } else if !self.undrawn[ix].is_empty() && x >= b.x + b.w - self.expand_width() {
+            Hit::Expand
+        } else {
+            Hit::Header
+        };
+        Some((ix, hit))
+    }
+
+    /// The width of a header's "+N", padding included, in diagram units.
+    pub(in crate::app) fn expand_width(&self) -> f32 {
+        f32::from(u8::try_from(layout::EXPAND_CHARS).unwrap_or(u8::MAX)) * self.metrics.char_width
+            + self.metrics.padding
     }
 
     /// A left-button press at the pane point `at`.
@@ -127,9 +249,9 @@ impl Diagram {
         let hit = self.table_at(at);
         let mut view = self.view.borrow_mut();
         view.drag = Some(match hit {
-            Some((ix, header)) => Drag::Table {
+            Some((ix, hit)) => Drag::Table {
                 ix,
-                header,
+                hit,
                 start: at,
                 origin: (view.boxes[ix].x, view.boxes[ix].y),
                 moved: false,
@@ -154,7 +276,7 @@ impl Diagram {
             }
             Drag::Table {
                 ix,
-                header,
+                hit,
                 start,
                 origin,
                 moved,
@@ -169,7 +291,7 @@ impl Diagram {
                 view.edges = layout::edges(&self.model, &view.boxes, &self.metrics);
                 view.drag = Some(Drag::Table {
                     ix,
-                    header,
+                    hit,
                     start,
                     origin,
                     moved: true,
@@ -179,16 +301,16 @@ impl Diagram {
         true
     }
 
-    /// The button came up: the table whose header was clicked, if it was a
-    /// click rather than a drag.
-    pub(in crate::app) fn release(&self) -> Option<usize> {
+    /// The button came up: the table whose header (or "+N") was clicked,
+    /// if it was a click rather than a drag.
+    pub(in crate::app) fn release(&self) -> Option<(usize, Hit)> {
         match self.view.borrow_mut().drag.take()? {
             Drag::Table {
                 ix,
-                header: true,
+                hit: hit @ (Hit::Header | Hit::Expand),
                 moved: false,
                 ..
-            } => Some(ix),
+            } => Some((ix, hit)),
             _ => None,
         }
     }
@@ -373,7 +495,8 @@ impl PgGuiApp {
                         let load_conn = conn.clone();
                         this.deliver_model(label, output, conn, cx, move || {
                             let mut catalog = db::Catalog::connect(&load_conn)?;
-                            graph.model(&mut catalog, &oids)
+                            let model = graph.model(&mut catalog, &oids)?;
+                            Ok((graph, model))
                         });
                     })
                     .ok();
@@ -467,14 +590,14 @@ impl PgGuiApp {
         output: Output,
         conn: String,
         cx: &mut Context<Self>,
-        load: impl FnOnce() -> Result<DataModel, String> + Send + 'static,
+        load: impl FnOnce() -> Result<(Graph, DataModel), String> + Send + 'static,
     ) {
         self.set_status(format!("Reading the data model of {label}…"), cx);
         cx.spawn(async move |this, cx| {
             let result = cx.background_spawn(async move { load() }).await;
             this.update(cx, |this, cx| {
-                let model = match result {
-                    Ok(model) => model,
+                let (graph, model) = match result {
+                    Ok(loaded) => loaded,
                     Err(err) => {
                         this.set_status(format!("Data model failed: {err}"), cx);
                         return;
@@ -502,7 +625,7 @@ impl PgGuiApp {
                     }
                     Output::Draw => {
                         let status = format!("Drew the data model of {label} ({count} {tables})");
-                        this.show_diagram(label, model, cx);
+                        this.show_diagram(label, conn, graph, model, cx);
                         this.set_status(status, cx);
                     }
                 }
@@ -513,16 +636,122 @@ impl PgGuiApp {
     }
 
     /// Lay `model` out and show it in the active tab's Model view.
-    fn show_diagram(&mut self, label: String, model: DataModel, cx: &mut Context<Self>) {
+    fn show_diagram(
+        &mut self,
+        label: String,
+        conn: String,
+        graph: Graph,
+        model: DataModel,
+        cx: &mut Context<Self>,
+    ) {
         let metrics = diagram_metrics(cx);
         let active = self.active_tab;
         let Some(tab) = self.tabs.get_mut(active) else {
             return;
         };
-        tab.result.model = Some(Rc::new(Diagram::new(label, model, metrics)));
+        let diagram = Diagram::new(label, conn, graph, model, metrics);
+        tab.result.model = Some(Rc::new(diagram));
         self.reveal_bottom_view(BottomView::Model, cx);
         cx.notify();
     }
+
+    /// Add table `ix`'s undrawn neighbours to `diagram`: read their columns
+    /// from the diagram's connection, then swap the grown diagram in for
+    /// the old one wherever it still is (the tab may have moved on, or been
+    /// parked with its connection, meanwhile).
+    pub(in crate::app) fn expand_diagram(
+        &mut self,
+        diagram: &Rc<Diagram>,
+        ix: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let added = diagram.undrawn[ix].len();
+        if added == 0 {
+            return;
+        }
+        let name = qualified_table(diagram, ix);
+        let oids: Vec<u32> = diagram
+            .model
+            .tables
+            .iter()
+            .map(|t| t.oid)
+            .chain(diagram.undrawn[ix].iter().copied())
+            .collect();
+        let (graph, conn) = (diagram.graph.clone(), diagram.conn.clone());
+        let old = diagram.clone();
+        let tables = if added == 1 { "table" } else { "tables" };
+        self.set_status(format!("Adding {added} {tables} beside {name}…"), cx);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let mut catalog = db::Catalog::connect(&conn)?;
+                    graph.model(&mut catalog, &oids)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                let model = match result {
+                    Ok(model) => model,
+                    Err(err) => {
+                        this.set_status(format!("Data model failed: {err}"), cx);
+                        return;
+                    }
+                };
+                let grown = Rc::new(old.grown(model, ix));
+                let slot = this
+                    .tabs
+                    .iter_mut()
+                    .filter_map(|tab| tab.result.model.as_mut())
+                    .find(|model| Rc::ptr_eq(model, &old));
+                if let Some(slot) = slot {
+                    *slot = grown;
+                    this.set_status(format!("Added {added} {tables} beside {name}"), cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Save `diagram`, as it is arranged now, to an SVG file the user picks.
+    pub(in crate::app) fn export_diagram_svg(
+        &mut self,
+        diagram: &Diagram,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = {
+            let view = diagram.view.borrow();
+            data_model::svg::svg(&diagram.model, &view.boxes, &view.edges, &diagram.metrics)
+        };
+        let seed = diagram
+            .model
+            .tables
+            .first()
+            .map_or("data-model", |t| t.name.as_str());
+        let rx = cx.prompt_for_new_path(&self.start_dir(), Some(&format!("{seed}.svg")));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = rx.await else { return };
+            let written = path.clone();
+            let result = cx
+                .background_spawn(async move { std::fs::write(&written, text) })
+                .await;
+            this.update(cx, |this, cx| match result {
+                Ok(()) => {
+                    this.set_status(format!("Saved the data model to {}", path.display()), cx);
+                }
+                Err(err) => this.set_status(format!("Save failed: {err}"), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
+/// `schema.name` of table `ix` of `diagram`.
+fn qualified_table(diagram: &Diagram, ix: usize) -> String {
+    let table = &diagram.model.tables[ix];
+    format!("{}.{}", table.schema, table.name)
 }
 
 fn direction_choice(form: &Entity<ModelForm>, direction: Direction) -> impl gpui::IntoElement {
@@ -655,7 +884,8 @@ mod tests {
             }],
             foreign_keys: Vec::new(),
         };
-        Diagram::new("app.t".into(), model, METRICS)
+        let graph = Graph::from_keys(1, Vec::new());
+        Diagram::new("app.t".into(), String::new(), graph, model, METRICS)
     }
 
     fn origin(diagram: &Diagram) -> (f32, f32) {
@@ -668,7 +898,7 @@ mod tests {
         let diagram = diagram();
         diagram.press((20., 20.));
         assert!(!diagram.drag_to((22., 21.)));
-        assert_eq!(diagram.release(), Some(0));
+        assert_eq!(diagram.release(), Some((0, Hit::Header)));
         assert_eq!(origin(&diagram), (10., 10.));
         // Below the header it is not.
         diagram.press((20., 40.));
@@ -694,6 +924,72 @@ mod tests {
         assert_eq!(diagram.release(), None);
         assert_eq!(diagram.view.borrow().viewport.pan, (-20., 30.));
         assert_eq!(origin(&diagram), (10., 10.));
+    }
+
+    fn table(oid: u32, name: &str) -> Table {
+        Table {
+            oid,
+            schema: "app".into(),
+            name: name.into(),
+            columns: vec![Column {
+                attnum: 1,
+                name: "id".into(),
+                data_type: "integer".into(),
+                not_null: true,
+                primary: true,
+            }],
+        }
+    }
+
+    fn fk(child: u32, parent: u32) -> crate::data_model::ForeignKey {
+        crate::data_model::ForeignKey {
+            name: format!("fk_{child}_{parent}"),
+            child,
+            child_columns: vec![1],
+            parent,
+            parent_columns: vec![1],
+            unique: false,
+        }
+    }
+
+    #[test]
+    fn growing_keeps_drawn_boxes_and_puts_parents_left_children_right() {
+        // orders (2) is drawn alone; it references customers (1) and
+        // order_events (3) references it.
+        let keys = vec![fk(2, 1), fk(3, 2)];
+        let model = DataModel {
+            tables: vec![table(2, "orders")],
+            foreign_keys: Vec::new(),
+        };
+        let diagram = Diagram::new(
+            "app.orders".into(),
+            String::new(),
+            Graph::from_keys(2, keys.clone()),
+            model,
+            METRICS,
+        );
+        assert_eq!(diagram.undrawn, vec![vec![1, 3]]);
+        diagram.view.borrow_mut().boxes[0].x = 300.;
+        let anchor = diagram.view.borrow().boxes[0];
+
+        let grown = diagram.grown(
+            DataModel {
+                tables: vec![
+                    table(2, "orders"),
+                    table(1, "customers"),
+                    table(3, "events"),
+                ],
+                foreign_keys: keys,
+            },
+            0,
+        );
+        let view = grown.view.borrow();
+        assert_eq!(view.boxes[0], anchor);
+        assert!(view.boxes[1].x + view.boxes[1].w < anchor.x);
+        assert!(view.boxes[2].x > anchor.x + anchor.w);
+        assert_eq!(view.edges.len(), 2);
+        assert_eq!(grown.undrawn, vec![Vec::<u32>::new(); 3]);
+        assert!(!view.fit_pending);
     }
 
     #[test]

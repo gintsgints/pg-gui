@@ -10,6 +10,7 @@
 //! one query.
 
 pub mod layout;
+pub mod svg;
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -89,20 +90,22 @@ pub struct Graph {
 }
 
 /// Read the data model around `schema.table`: the tables at most `depth`
-/// foreign-key hops away from it, following keys in both directions.
+/// foreign-key hops away from it, following keys in both directions. The
+/// graph comes back too, for a drawing to grow from later.
 pub fn load(
     catalog: &mut Catalog,
     schema: &str,
     table: &str,
     depth: usize,
-) -> Result<DataModel, String> {
+) -> Result<(Graph, DataModel), String> {
     let graph = Graph::load(catalog, schema, table)?;
     let oids: Vec<u32> = graph
         .reach(Direction::Both, depth, &HashSet::new())
         .iter()
         .map(|reached| reached.oid)
         .collect();
-    graph.model(catalog, &oids)
+    let model = graph.model(catalog, &oids)?;
+    Ok((graph, model))
 }
 
 impl Graph {
@@ -143,12 +146,51 @@ impl Graph {
         })
     }
 
+    /// A graph of just `foreign_keys`, with no table names.
+    #[cfg(test)]
+    pub fn from_keys(seed: u32, foreign_keys: Vec<ForeignKey>) -> Self {
+        Self {
+            seed,
+            names: BTreeMap::new(),
+            foreign_keys,
+        }
+    }
+
     /// `schema.name` of a table in the graph.
     pub fn qualified_name(&self, oid: u32) -> String {
         self.names.get(&oid).map_or_else(
             || oid.to_string(),
             |(schema, name)| format!("{schema}.{name}"),
         )
+    }
+
+    /// The tables one foreign key away from `oid`, either way, by oid; never
+    /// `oid` itself.
+    pub fn neighbours(&self, oid: u32) -> Vec<u32> {
+        let mut out: Vec<u32> = self
+            .foreign_keys
+            .iter()
+            .filter_map(|fk| {
+                if fk.child == oid {
+                    Some(fk.parent)
+                } else if fk.parent == oid {
+                    Some(fk.child)
+                } else {
+                    None
+                }
+            })
+            .filter(|&other| other != oid)
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Whether `child` has a foreign key onto `parent`.
+    pub fn references(&self, child: u32, parent: u32) -> bool {
+        self.foreign_keys
+            .iter()
+            .any(|fk| fk.child == child && fk.parent == parent)
     }
 
     /// The tables at most `depth` foreign-key hops from the seed, following
@@ -521,6 +563,23 @@ mod tests {
     }
 
     #[test]
+    fn neighbours_lists_both_directions_once_and_never_itself() {
+        let graph = graph(
+            2,
+            vec![
+                fk("orders_fk", 2, &[2], 1),
+                fk("orders_fk2", 2, &[3], 1),
+                fk("events_fk", 3, &[2], 2),
+                fk("self", 2, &[4], 2),
+            ],
+        );
+        assert_eq!(graph.neighbours(2), vec![1, 3]);
+        assert_eq!(graph.neighbours(4), Vec::<u32>::new());
+        assert!(graph.references(2, 1));
+        assert!(!graph.references(1, 2));
+    }
+
+    #[test]
     fn reach_survives_cycles_and_self_references() {
         let keys = vec![
             fk("a_b", 1, &[1], 2),
@@ -639,7 +698,7 @@ mod tests {
     fn embedded_docker_orders_model_reaches_both_neighbours() {
         let mut catalog = Catalog::connect("postgres://pgui:pgui@localhost:5433/pgui_test")
             .expect("docker database");
-        let model = load(&mut catalog, "app", "orders", 1).expect("model loads");
+        let (_, model) = load(&mut catalog, "app", "orders", 1).expect("model loads");
         let names: Vec<&str> = model.tables.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["orders", "customers", "order_events"]);
         assert_eq!(model.foreign_keys.len(), 2);
