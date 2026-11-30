@@ -24,9 +24,8 @@
 //! Each launch goes through [`App::launch_for_results`], which pins the
 //! layout so the grid's rows and the log's lines sit at known offsets.
 //! Within the grid the scenarios click only cell (0, 0) — the first value
-//! column starts right of the row-header gutter and the row numbers
-//! whatever the columns' widths — and
-//! walk from there with the arrows. (Escape then Right is no way to get
+//! column starts right of the row-number gutter whatever the columns'
+//! widths — and walk from there with the arrows. (Escape then Right is no way to get
 //! there: clearing the selection puts the table back in row mode, where
 //! Right moves a column selection instead.)
 
@@ -71,9 +70,8 @@ fn grid_x(app: &App) -> f64 {
     width / 2.
 }
 
-/// Inside the grid's first value column: past the row-header gutter and
-/// the row numbers (about 50 points together for a five-row set) and well
-/// short of the second column, however the columns are stretched over the
+/// Inside the grid's first value column: past the row-number gutter
+/// (about 25 points for a five-row set) and well short of the second column, however the columns are stretched over the
 /// window's width.
 const FIRST_COLUMN_X: f64 = harness::RESULTS_LEFT + 100.;
 

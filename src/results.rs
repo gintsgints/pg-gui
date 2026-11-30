@@ -1,9 +1,10 @@
 use std::collections::{BTreeSet, HashMap};
 
 use gpui::{
-    App, Context, Div, FontId, InteractiveElement as _, IntoElement, Modifiers, MouseButton,
-    MouseDownEvent, ParentElement as _, Pixels, Stateful, Styled as _, Window, div, font,
-    prelude::FluentBuilder as _, px,
+    App, ClickEvent, Context, Div, FontId, InteractiveElement as _, IntoElement, Modifiers,
+    MouseButton, MouseDownEvent, ParentElement as _, Pixels, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Window, div, font, prelude::FluentBuilder as _,
+    px,
 };
 use gpui_component::{
     ActiveTheme as _,
@@ -40,10 +41,15 @@ const MEASURE_CHARS: usize = 120;
 const PREFETCH_ROWS: usize = 50;
 /// What a SQL NULL renders (and therefore measures) as.
 const NULL_TEXT: &str = "NULL";
-/// Header of the row-number column.
-const ROW_NUMBER_TEXT: &str = "#";
-/// The row-number column's index in the grid: pinned to the left edge,
-/// before every column of the result set.
+/// Space left of the widest row number in the gutter.
+const ROW_NUMBER_PAD_LEFT: Pixels = px(2.);
+/// Space between a row number and the gutter's border.
+const ROW_NUMBER_PAD_RIGHT: Pixels = px(4.);
+/// Row numbers draw at `text_xs`, three quarters of a rem.
+const ROW_NUMBER_SCALE: f32 = 0.75;
+/// The row-number gutter's index in the grid: a column pinned to the left
+/// edge, before every column of the result set, standing in for the
+/// table's own row header (which has no room for text, so it is hidden).
 const ROW_NUMBER_COL: usize = 0;
 
 /// Measures cell text in the font a table cell draws with.
@@ -65,11 +71,16 @@ struct CellMetrics {
 
 impl CellMetrics {
     fn new(cx: &App) -> Self {
-        let text_system = cx.text_system();
-        let font_id = text_system.resolve_font(&font(cx.theme().font_family.clone()));
         // A cell sets no text size of its own, so it draws at the root's
         // default of one rem, which `Root` sets from the theme.
-        let font_size = cx.theme().font_size;
+        Self::scaled(1., cx)
+    }
+
+    /// Metrics for text drawn at `scale` rem.
+    fn scaled(scale: f32, cx: &App) -> Self {
+        let text_system = cx.text_system();
+        let font_id = text_system.resolve_font(&font(cx.theme().font_family.clone()));
+        let font_size = cx.theme().font_size * scale;
         let fallback = text_system
             .ch_advance(font_id, font_size)
             .unwrap_or(font_size);
@@ -142,7 +153,7 @@ pub struct ResultsDelegate {
     /// The result set's own columns; the grid draws them after
     /// [`ROW_NUMBER_COL`], so a grid column index is one past these.
     columns: Vec<Column>,
-    /// The row-number column, sized to the largest number it shows.
+    /// The row-number gutter, sized to the largest number it shows.
     row_numbers: Column,
     /// Each column's measured content width, kept apart from the width
     /// it draws at so stretching stays idempotent and reversible.
@@ -183,20 +194,18 @@ impl ResultsDelegate {
         self.measure_columns(false, cx);
     }
 
-    /// Fit the row-number column to the widest number it shows, i.e. to
+    /// Fit the row-number gutter to the widest number it shows, i.e. to
     /// the digit count of the last row's number.
-    fn measure_row_numbers(&mut self, metrics: &mut CellMetrics, cx: &App) {
+    fn measure_row_numbers(&mut self, cx: &App) {
         let digits = self.rows.len().max(1).to_string().len();
-        let width = metrics
-            .text_width(&"0".repeat(digits), cx)
-            .max(metrics.text_width(ROW_NUMBER_TEXT, cx));
-        self.row_numbers = Column::new("row-number", ROW_NUMBER_TEXT)
+        let width = CellMetrics::scaled(ROW_NUMBER_SCALE, cx).text_width(&"0".repeat(digits), cx);
+        self.row_numbers = Column::new("row-number", "")
             .fixed_left()
-            .text_right()
+            .p_0()
             .selectable(false)
             .resizable(false)
             .movable(false)
-            .width(width + CELL_PADDING);
+            .width(ROW_NUMBER_PAD_LEFT + width + ROW_NUMBER_PAD_RIGHT);
     }
 
     /// Append a fetched batch to the end of the current result set; the
@@ -209,7 +218,7 @@ impl ResultsDelegate {
         if undersampled {
             self.measure_columns(true, cx);
         } else {
-            self.measure_row_numbers(&mut CellMetrics::new(cx), cx);
+            self.measure_row_numbers(cx);
         }
     }
 
@@ -230,7 +239,7 @@ impl ResultsDelegate {
                 }
             })
             .collect();
-        self.measure_row_numbers(&mut metrics, cx);
+        self.measure_row_numbers(cx);
         self.apply_widths();
     }
 
@@ -374,6 +383,32 @@ impl ResultsDelegate {
     }
 }
 
+impl ResultsDelegate {
+    /// A row's number in the gutter, drawn like the table's own row header:
+    /// a plain click selects the row (shift/cmd-clicks are `render_tr`'s).
+    fn render_row_number(row_ix: usize, cx: &mut Context<TableState<Self>>) -> Stateful<Div> {
+        div()
+            .id(("row-number", row_ix))
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_end()
+            .pl(ROW_NUMBER_PAD_LEFT)
+            .pr(ROW_NUMBER_PAD_RIGHT)
+            .text_xs()
+            .bg(cx.theme().tokens.table_head)
+            .text_color(cx.theme().muted_foreground)
+            .child((row_ix + 1).to_string())
+            .on_click(cx.listener(move |table, event: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                let modifiers = event.modifiers();
+                if !(modifiers.shift || modifiers.secondary(cx)) {
+                    table.set_selected_row(row_ix, cx);
+                }
+            }))
+    }
+}
+
 impl TableDelegate for ResultsDelegate {
     /// The result set's columns plus the row numbers, which a set with no
     /// columns (nothing run yet, or a command) leaves out with the rest.
@@ -397,7 +432,7 @@ impl TableDelegate for ResultsDelegate {
         }
     }
 
-    /// A click on the header's top-left corner — the row-header column's
+    /// A click on the header's top-left corner — the row-number gutter's
     /// head, left of the columns' viewport — selects every row, as in a
     /// spreadsheet. The table draws that corner without a click handler of
     /// its own, so it is found by position on the header row instead.
@@ -449,14 +484,13 @@ impl TableDelegate for ResultsDelegate {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         if col_ix == ROW_NUMBER_COL {
-            return div()
-                .text_color(cx.theme().muted_foreground)
-                .child((row_ix + 1).to_string());
+            return Self::render_row_number(row_ix, cx).into_any_element();
         }
         match self.cell_value(row_ix, col_ix) {
             Some(v) => div().child(v),
             None => div().text_color(cx.theme().muted_foreground).child("NULL"),
         }
+        .into_any_element()
     }
 
     fn has_more(&self, cx: &App) -> bool {

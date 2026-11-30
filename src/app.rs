@@ -778,6 +778,8 @@ impl PgGuiApp {
         cx.new(|cx| {
             TableState::new(ResultsDelegate::default().with_more_rows(more), window, cx)
                 .cell_selectable(true)
+                // The delegate draws its own gutter, with the row numbers.
+                .row_header(false)
         })
     }
 
