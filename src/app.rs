@@ -444,6 +444,9 @@ pub struct PgGuiApp {
     /// The lazily-loaded object model backing [`Self::db_tree_state`]; the
     /// single source of truth, re-projected to `TreeItem`s on every change.
     db_nodes: Vec<db_tree::DbNode>,
+    /// [`Self::db_nodes`]' kinds by id, re-derived with the tree's items, so
+    /// a row picks its icon without a search of the model.
+    db_kinds: HashMap<SharedString, db_tree::NodeKind>,
     /// Ids of the browser's expanded nodes, re-applied when the tree is
     /// rebuilt (the widget itself has no lazy/expansion-preserving API).
     db_expanded: HashSet<SharedString>,
@@ -689,6 +692,7 @@ impl PgGuiApp {
             db_sidebar_state,
             db_tree_state,
             db_nodes: Vec::new(),
+            db_kinds: HashMap::new(),
             db_expanded: HashSet::new(),
             db_filter_input,
             db_filter: String::new(),
@@ -1101,6 +1105,7 @@ impl PgGuiApp {
     /// (UI-side only); runs after every model or filter change.
     fn rebuild_db_tree(&mut self, cx: &mut Context<Self>) {
         let items = db_tree::to_tree_items(&self.db_nodes, &self.db_expanded, &self.db_filter);
+        self.db_kinds = db_tree::kinds(&self.db_nodes);
         let selected = &mut self.db_selected;
         self.db_tree_state.update(cx, |state, cx| {
             // A row hidden by the filter has no selection to report; keep the

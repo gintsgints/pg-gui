@@ -3,6 +3,7 @@
 
 mod ai;
 mod app;
+mod assets;
 mod config;
 mod data_model;
 mod db;
@@ -244,13 +245,14 @@ fn main() {
     // moment an assistive technology activates the accessibility tree.
     // Drop back to `gpui_platform::application()` once fixed upstream.
     //
-    // The asset source is the component icon bundle: gpui-component draws
+    // The asset source is the component icon bundle (plus the icons pg-gui
+    // draws itself, `assets::AppAssets`): gpui-component draws
     // some of its own controls with `IconName` SVGs, which it loads through
     // the app's asset source — the editor's code-folding chevron among them
     // (built in its `set_editor_style`, so an app cannot restyle it) — and
     // without a source registered they paint nothing at all.
     let app = gpui::Application::new_inaccessible(gpui_platform::current_platform(false))
-        .with_assets(gpui_kit_assets::Assets);
+        .with_assets(assets::AppAssets);
 
     app.run(move |cx: &mut App| {
         #[cfg(feature = "dhat-heap")]

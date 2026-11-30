@@ -5,7 +5,7 @@ use gpui::{
     SharedString, Styled as _, div, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Sizable as _,
+    ActiveTheme as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
@@ -15,6 +15,7 @@ use gpui_component::{
     tree::tree,
     v_flex,
 };
+use gpui_kit_assets::IconName;
 
 use crate::RefreshDbTree;
 use crate::app::data_model::Output;
@@ -111,7 +112,8 @@ impl PgGuiApp {
                                 // A text glyph rather than an `IconName` SVG:
                                 // an arrow for expandable nodes, blank for leaves.
                                 // See `tree_row_action` for why a tree row keeps
-                                // its element count down.
+                                // its element count down — the kind icon after
+                                // it is the one SVG a row spends.
                                 let glyph = if !entry.is_folder() {
                                     ""
                                 } else if entry.is_expanded() {
@@ -119,6 +121,16 @@ impl PgGuiApp {
                                 } else {
                                     "▸"
                                 };
+                                let icon = this
+                                    .db_kinds
+                                    .get(&item.id)
+                                    .and_then(|kind| kind_icon(*kind))
+                                    .map(|icon| {
+                                        Icon::new(icon)
+                                            .xsmall()
+                                            .flex_none()
+                                            .text_color(cx.theme().muted_foreground)
+                                    });
                                 let label_row = h_flex()
                                     .gap_1()
                                     .child(
@@ -133,6 +145,7 @@ impl PgGuiApp {
                                             .text_color(cx.theme().sidebar_foreground)
                                             .child(glyph),
                                     )
+                                    .children(icon)
                                     .child(item.label.clone());
                                 let list_item = ListItem::new(ix)
                                     .w_full()
@@ -179,7 +192,7 @@ impl PgGuiApp {
         cx: &mut Context<Self>,
     ) -> Vec<gpui::Stateful<gpui::Div>> {
         let mut actions = Vec::new();
-        if db_tree::find(&self.db_nodes, id).is_some_and(|node| node.kind == NodeKind::Table) {
+        if self.db_kinds.get(id) == Some(&NodeKind::Table) {
             let model_id = id.clone();
             actions.push(Self::tree_row_action(
                 SharedString::from(format!("db-model-{id}")),
@@ -246,4 +259,33 @@ impl PgGuiApp {
             refresh.update(cx, |this, cx| this.refresh_db_node(refresh_id.clone(), cx));
         }))
     }
+}
+
+/// The icon a browser row of `kind` draws before its label: a schema, a
+/// table, a table's Definition, and an object-type folder, which draws the
+/// icon of the objects it holds. Object leaves draw none.
+fn kind_icon(kind: NodeKind) -> Option<IconName> {
+    Some(match kind {
+        NodeKind::Schema => IconName::Database,
+        NodeKind::TablesFolder | NodeKind::Table => IconName::Table,
+        NodeKind::TableDefinition => IconName::FileCode,
+        NodeKind::ViewsFolder => IconName::Eye,
+        NodeKind::MatViewsFolder => IconName::Layers,
+        NodeKind::FunctionsFolder => IconName::SquareFunction,
+        NodeKind::SequencesFolder => IconName::ListOrdered,
+        NodeKind::TypesFolder => IconName::Type,
+        NodeKind::IndexesFolder => IconName::ArrowDownAZ,
+        NodeKind::ConstraintsFolder => IconName::KeyRound,
+        NodeKind::TriggersFolder => IconName::Zap,
+        NodeKind::ColumnsFolder => IconName::Columns3,
+        NodeKind::View
+        | NodeKind::MatView
+        | NodeKind::Function
+        | NodeKind::Sequence
+        | NodeKind::Type
+        | NodeKind::Index
+        | NodeKind::Constraint
+        | NodeKind::Trigger
+        | NodeKind::Column => return None,
+    })
 }

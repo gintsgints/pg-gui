@@ -14,7 +14,7 @@
 //! unlike `TreeItem`) whose result fills the folder's children and triggers a
 //! re-projection.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use gpui::SharedString;
 use gpui_component::tree::TreeItem;
@@ -460,6 +460,20 @@ fn placeholder_label(node: &DbNode) -> SharedString {
         // Loaded with no real children: the object set is empty.
         _ => "(empty)".into(),
     }
+}
+
+/// Every node's kind by id, so a drawn row (which carries only its id) can
+/// tell what it is without searching the model. Placeholder rows have none.
+pub fn kinds(nodes: &[DbNode]) -> HashMap<SharedString, NodeKind> {
+    fn walk(nodes: &[DbNode], kinds: &mut HashMap<SharedString, NodeKind>) {
+        for node in nodes {
+            kinds.insert(node.id.clone(), node.kind);
+            walk(&node.children, kinds);
+        }
+    }
+    let mut kinds = HashMap::new();
+    walk(nodes, &mut kinds);
+    kinds
 }
 
 /// Project the model to `TreeItem`s. Expansion is re-applied from `expanded`
