@@ -73,8 +73,6 @@ pub struct Layout {
     pub boxes: Vec<Rect>,
     /// One line per foreign key, aligned with [`DataModel::foreign_keys`].
     pub edges: Vec<Edge>,
-    pub width: f32,
-    pub height: f32,
 }
 
 /// Lay `model` out for `metrics`.
@@ -135,22 +133,41 @@ pub fn layout(model: &DataModel, metrics: &Metrics) -> Layout {
         }
     }
 
-    let edges = model
+    let edges = edges(model, &boxes, metrics);
+    Layout { boxes, edges }
+}
+
+/// One line per foreign key of `model` between `boxes` (aligned with its
+/// tables), from geometry alone so it can be re-run as boxes are dragged.
+/// A line leaves and enters by the sides that face each other; when the
+/// two boxes overlap horizontally (a self-reference, a diamond's two
+/// parents in one layer, a box dragged above another) it loops out to the
+/// right and back.
+#[must_use]
+pub fn edges(model: &DataModel, boxes: &[Rect], metrics: &Metrics) -> Vec<Edge> {
+    let index: HashMap<u32, usize> = model
+        .tables
+        .iter()
+        .enumerate()
+        .map(|(ix, table)| (table.oid, ix))
+        .collect();
+    model
         .foreign_keys
         .iter()
-        .zip(&links)
-        .map(|(fk, &(child, parent))| {
-            let (from_side, to_side) = match layer_of[parent].cmp(&layer_of[child]) {
-                std::cmp::Ordering::Less => (Side::Left, Side::Right),
-                std::cmp::Ordering::Greater => (Side::Right, Side::Left),
-                // Same layer (a self-reference, or a diamond): loop out to
-                // the right and back.
-                std::cmp::Ordering::Equal => (Side::Right, Side::Right),
+        .filter_map(|fk| {
+            let (child, parent) = (*index.get(&fk.child)?, *index.get(&fk.parent)?);
+            let (c, p) = (boxes[child], boxes[parent]);
+            let (from_side, to_side) = if p.x + p.w < c.x {
+                (Side::Left, Side::Right)
+            } else if c.x + c.w < p.x {
+                (Side::Right, Side::Left)
+            } else {
+                (Side::Right, Side::Right)
             };
-            Edge {
+            Some(Edge {
                 from: anchor(
                     &model.tables[child],
-                    boxes[child],
+                    c,
                     fk.child_columns.first(),
                     from_side,
                     metrics,
@@ -158,22 +175,104 @@ pub fn layout(model: &DataModel, metrics: &Metrics) -> Layout {
                 from_side,
                 to: anchor(
                     &model.tables[parent],
-                    boxes[parent],
+                    p,
                     fk.parent_columns.first(),
                     to_side,
                     metrics,
                 ),
                 to_side,
                 many: !fk.unique,
-            }
+            })
         })
-        .collect();
+        .collect()
+}
 
-    Layout {
-        boxes,
-        edges,
-        width: (x - metrics.layer_gap + metrics.padding).max(0.),
-        height: height + 2. * metrics.padding,
+/// The area `boxes` cover, with `padding` to spare all round; empty when
+/// there are none. Boxes may have been dragged past the origin.
+#[must_use]
+pub fn extent(boxes: &[Rect], padding: f32) -> Rect {
+    let Some(first) = boxes.first() else {
+        return Rect {
+            x: 0.,
+            y: 0.,
+            w: 0.,
+            h: 0.,
+        };
+    };
+    let init = (first.x, first.y, first.x + first.w, first.y + first.h);
+    let (x0, y0, x1, y1) = boxes.iter().fold(init, |(x0, y0, x1, y1), b| {
+        (
+            x0.min(b.x),
+            y0.min(b.y),
+            x1.max(b.x + b.w),
+            y1.max(b.y + b.h),
+        )
+    });
+    Rect {
+        x: x0 - padding,
+        y: y0 - padding,
+        w: x1 - x0 + 2. * padding,
+        h: y1 - y0 + 2. * padding,
+    }
+}
+
+/// How the diagram sits in its pane: screen = `pan` + diagram × `zoom`, in
+/// pixels relative to the pane's top-left corner.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Viewport {
+    pub pan: (f32, f32),
+    pub zoom: f32,
+}
+
+impl Default for Viewport {
+    fn default() -> Self {
+        Self {
+            pan: (0., 0.),
+            zoom: 1.,
+        }
+    }
+}
+
+impl Viewport {
+    pub const MIN_ZOOM: f32 = 0.2;
+    pub const MAX_ZOOM: f32 = 3.;
+
+    #[must_use]
+    pub fn to_screen(self, (x, y): (f32, f32)) -> (f32, f32) {
+        (self.pan.0 + x * self.zoom, self.pan.1 + y * self.zoom)
+    }
+
+    #[must_use]
+    pub fn to_diagram(self, (x, y): (f32, f32)) -> (f32, f32) {
+        ((x - self.pan.0) / self.zoom, (y - self.pan.1) / self.zoom)
+    }
+
+    /// Scale by `factor` (clamped to the zoom range), keeping the diagram
+    /// point under the pane point `at` where it is.
+    pub fn zoom_at(&mut self, at: (f32, f32), factor: f32) {
+        let zoom = (self.zoom * factor).clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+        let under = self.to_diagram(at);
+        self.zoom = zoom;
+        self.pan = (at.0 - under.0 * zoom, at.1 - under.1 * zoom);
+    }
+
+    /// The viewport that shows the diagram area `area` whole and centred in
+    /// a `pane`, never enlarged past 1:1.
+    #[must_use]
+    pub fn fit(area: Rect, pane: (f32, f32)) -> Self {
+        if area.w <= 0. || area.h <= 0. || pane.0 <= 0. || pane.1 <= 0. {
+            return Self::default();
+        }
+        let zoom = (pane.0 / area.w)
+            .min(pane.1 / area.h)
+            .clamp(Self::MIN_ZOOM, 1.);
+        Self {
+            pan: (
+                (pane.0 - area.w * zoom) / 2. - area.x * zoom,
+                (pane.1 - area.h * zoom) / 2. - area.y * zoom,
+            ),
+            zoom,
+        }
     }
 }
 
@@ -376,7 +475,9 @@ mod tests {
         assert!(customers.x < orders.x, "{layout:?}", layout = layout.boxes);
         assert!(orders.x < events.x);
         assert_eq!(customers.x, METRICS.padding);
-        assert_eq!(layout.width, events.x + events.w + METRICS.padding);
+        // The padding is the margin all round.
+        let area = extent(&layout.boxes, METRICS.padding);
+        assert_eq!((area.x, area.y), (0., 0.));
     }
 
     #[test]
@@ -415,10 +516,7 @@ mod tests {
             (invoices, orders)
         };
         assert!(upper.y + upper.h + METRICS.box_gap <= lower.y + 0.01);
-        for rect in &layout.boxes {
-            assert!(rect.y >= METRICS.padding);
-            assert!(rect.y + rect.h <= layout.height - METRICS.padding + 0.01);
-        }
+        assert_eq!(extent(&layout.boxes, METRICS.padding).y, 0.);
     }
 
     #[test]
@@ -445,6 +543,84 @@ mod tests {
     }
 
     #[test]
+    fn a_dragged_box_turns_its_lines_around() {
+        let model = shop();
+        let mut boxes = layout(&model, &METRICS).boxes;
+        // Move customers (the parent) to the right of orders.
+        boxes[1].x = boxes[2].x + boxes[2].w + 50.;
+        let edge = edges(&model, &boxes, &METRICS)[0];
+        assert_eq!((edge.from_side, edge.to_side), (Side::Right, Side::Left));
+        assert_eq!(edge.to.0, boxes[1].x);
+        // Directly above it, they overlap horizontally: loop on the right.
+        boxes[1].x = boxes[0].x;
+        let edge = edges(&model, &boxes, &METRICS)[0];
+        assert_eq!((edge.from_side, edge.to_side), (Side::Right, Side::Right));
+    }
+
+    #[test]
+    fn extent_covers_every_box() {
+        let boxes = [
+            Rect {
+                x: 10.,
+                y: 10.,
+                w: 100.,
+                h: 50.,
+            },
+            Rect {
+                x: 200.,
+                y: -5.,
+                w: 40.,
+                h: 200.,
+            },
+        ];
+        let area = extent(&boxes, 10.);
+        assert_eq!(
+            area,
+            Rect {
+                x: 0.,
+                y: -15.,
+                w: 250.,
+                h: 220.
+            }
+        );
+        assert_eq!(extent(&[], 10.).w, 0.);
+    }
+
+    #[test]
+    fn zooming_keeps_the_point_under_the_cursor() {
+        let mut view = Viewport {
+            pan: (30., -20.),
+            zoom: 1.,
+        };
+        let at = (200., 120.);
+        let under = view.to_diagram(at);
+        view.zoom_at(at, 2.);
+        assert_eq!(view.zoom, 2.);
+        assert_eq!(view.to_screen(under), at);
+        view.zoom_at(at, 100.);
+        assert_eq!(view.zoom, Viewport::MAX_ZOOM);
+    }
+
+    #[test]
+    fn fit_shrinks_to_the_pane_and_centres() {
+        let area = |x, y, w, h| Rect { x, y, w, h };
+        let view = Viewport::fit(area(0., 0., 1000., 400.), (500., 400.));
+        assert_eq!(view.zoom, 0.5);
+        assert_eq!(view.pan, (0., 100.));
+        // Never enlarged past 1:1.
+        let view = Viewport::fit(area(0., 0., 100., 100.), (500., 300.));
+        assert_eq!(view.zoom, 1.);
+        assert_eq!(view.pan, (200., 100.));
+        // An area left of the origin is moved into view.
+        let view = Viewport::fit(area(-100., 0., 100., 100.), (500., 300.));
+        assert_eq!(view.to_screen((-100., 0.)), (200., 100.));
+        assert_eq!(
+            Viewport::fit(area(0., 0., 0., 0.), (500., 300.)),
+            Viewport::default()
+        );
+    }
+
+    #[test]
     fn an_empty_model_lays_out_to_nothing() {
         let model = DataModel {
             tables: Vec::new(),
@@ -452,6 +628,6 @@ mod tests {
         };
         let layout = layout(&model, &METRICS);
         assert_eq!(layout.boxes, Vec::new());
-        assert_eq!(layout.width, 0.);
+        assert_eq!(layout.edges, Vec::new());
     }
 }

@@ -4,13 +4,14 @@
 //! the Data Model dialog loads the foreign-key graph once and lets the user
 //! pick the direction, the depth and which tables to leave out first.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _,
-    IntoElement as _, ParentElement as _, SharedString, StatefulInteractiveElement as _,
-    Styled as _, WeakEntity, Window, div, px,
+    AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, Entity,
+    InteractiveElement as _, IntoElement as _, ParentElement as _, Pixels, SharedString,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, px,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, WindowExt as _,
@@ -22,7 +23,7 @@ use gpui_component::{
 };
 
 use crate::app::{BottomView, PgGuiApp};
-use crate::data_model::layout::{self, Layout, Metrics};
+use crate::data_model::layout::{self, Edge, Metrics, Rect, Viewport};
 use crate::data_model::{self, DataModel, Direction, Graph};
 use crate::{db, db_tree};
 
@@ -47,9 +48,195 @@ pub(in crate::app) struct Diagram {
     /// `schema.table` of the table it was drawn around.
     pub(in crate::app) label: String,
     pub(in crate::app) model: DataModel,
-    pub(in crate::app) layout: Layout,
-    /// The sizes `layout` was computed for, which the boxes are drawn at.
+    /// The sizes the layout was computed for, which the boxes are drawn at.
     pub(in crate::app) metrics: Metrics,
+    /// Where the boxes are now and how the pane shows them. Behind a
+    /// `RefCell` because the canvas's own mouse listeners move it, between
+    /// frames, without going through the app.
+    pub(in crate::app) view: Rc<RefCell<DiagramView>>,
+}
+
+/// The part of a [`Diagram`] the user changes by dragging and zooming.
+pub(in crate::app) struct DiagramView {
+    /// One per table, in diagram coordinates; starts as the layout's.
+    pub(in crate::app) boxes: Vec<Rect>,
+    /// Re-derived from `boxes` whenever one moves.
+    pub(in crate::app) edges: Vec<Edge>,
+    pub(in crate::app) viewport: Viewport,
+    /// The pane's bounds in the window, as last drawn — what pointer
+    /// positions are made relative to, and what Fit and the zoom buttons
+    /// fit and zoom about.
+    pub(in crate::app) pane: Bounds<Pixels>,
+    /// Fit the diagram to the pane on the next frame that knows its size.
+    pub(in crate::app) fit_pending: bool,
+    pub(in crate::app) drag: Option<Drag>,
+}
+
+/// A left-button press in progress on the pane.
+#[derive(Clone, Copy)]
+pub(in crate::app) enum Drag {
+    /// On the background: moves the viewport.
+    Pan { start: (f32, f32), pan: (f32, f32) },
+    /// On a table: moves its box. A press on the header that never moved is
+    /// a click, which opens the table's definition.
+    Table {
+        ix: usize,
+        header: bool,
+        start: (f32, f32),
+        origin: (f32, f32),
+        moved: bool,
+    },
+}
+
+/// How far the pointer may travel, in pixels, before a press is a drag.
+const CLICK_SLOP: f32 = 3.;
+
+impl Diagram {
+    fn new(label: String, model: DataModel, metrics: Metrics) -> Self {
+        let layout = layout::layout(&model, &metrics);
+        Self {
+            label,
+            model,
+            metrics,
+            view: Rc::new(RefCell::new(DiagramView {
+                boxes: layout.boxes,
+                edges: layout.edges,
+                viewport: Viewport::default(),
+                pane: Bounds::default(),
+                fit_pending: true,
+                drag: None,
+            })),
+        }
+    }
+
+    /// The table whose box is under the pane point `at`, topmost first, and
+    /// whether `at` is on its header.
+    pub(in crate::app) fn table_at(&self, at: (f32, f32)) -> Option<(usize, bool)> {
+        let view = self.view.borrow();
+        let (x, y) = view.viewport.to_diagram(at);
+        view.boxes
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, b)| x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h)
+            .map(|(ix, b)| (ix, y - b.y <= self.metrics.header_height))
+    }
+
+    /// A left-button press at the pane point `at`.
+    pub(in crate::app) fn press(&self, at: (f32, f32)) {
+        let hit = self.table_at(at);
+        let mut view = self.view.borrow_mut();
+        view.drag = Some(match hit {
+            Some((ix, header)) => Drag::Table {
+                ix,
+                header,
+                start: at,
+                origin: (view.boxes[ix].x, view.boxes[ix].y),
+                moved: false,
+            },
+            None => Drag::Pan {
+                start: at,
+                pan: view.viewport.pan,
+            },
+        });
+    }
+
+    /// The pointer moved to `at` with the button down; whether anything
+    /// moved.
+    pub(in crate::app) fn drag_to(&self, at: (f32, f32)) -> bool {
+        let mut view = self.view.borrow_mut();
+        let Some(drag) = view.drag else {
+            return false;
+        };
+        match drag {
+            Drag::Pan { start, pan } => {
+                view.viewport.pan = (pan.0 + at.0 - start.0, pan.1 + at.1 - start.1);
+            }
+            Drag::Table {
+                ix,
+                header,
+                start,
+                origin,
+                moved,
+            } => {
+                let (dx, dy) = (at.0 - start.0, at.1 - start.1);
+                if !moved && dx.abs() <= CLICK_SLOP && dy.abs() <= CLICK_SLOP {
+                    return false;
+                }
+                let zoom = view.viewport.zoom;
+                view.boxes[ix].x = origin.0 + dx / zoom;
+                view.boxes[ix].y = origin.1 + dy / zoom;
+                view.edges = layout::edges(&self.model, &view.boxes, &self.metrics);
+                view.drag = Some(Drag::Table {
+                    ix,
+                    header,
+                    start,
+                    origin,
+                    moved: true,
+                });
+            }
+        }
+        true
+    }
+
+    /// The button came up: the table whose header was clicked, if it was a
+    /// click rather than a drag.
+    pub(in crate::app) fn release(&self) -> Option<usize> {
+        match self.view.borrow_mut().drag.take()? {
+            Drag::Table {
+                ix,
+                header: true,
+                moved: false,
+                ..
+            } => Some(ix),
+            _ => None,
+        }
+    }
+
+    pub(in crate::app) fn pan_by(&self, (dx, dy): (f32, f32)) {
+        let mut view = self.view.borrow_mut();
+        view.viewport.pan = (view.viewport.pan.0 + dx, view.viewport.pan.1 + dy);
+    }
+
+    /// Zoom by `factor` about the pane point `at`, or about the pane's
+    /// centre.
+    pub(in crate::app) fn zoom(&self, at: Option<(f32, f32)>, factor: f32) {
+        let mut view = self.view.borrow_mut();
+        let size = view.pane.size;
+        let at = at.unwrap_or((f32::from(size.width) / 2., f32::from(size.height) / 2.));
+        view.viewport.zoom_at(at, factor);
+    }
+
+    /// Show the whole diagram, centred, on the next frame.
+    pub(in crate::app) fn fit(&self) {
+        self.view.borrow_mut().fit_pending = true;
+    }
+
+    /// Put every box back where the layout put it, and fit.
+    pub(in crate::app) fn reset_layout(&self) {
+        let layout = layout::layout(&self.model, &self.metrics);
+        let mut view = self.view.borrow_mut();
+        view.boxes = layout.boxes;
+        view.edges = layout.edges;
+        view.fit_pending = true;
+    }
+
+    /// Apply a pending fit for a pane of `pane` bounds; whether the viewport
+    /// changed (so the frame drawn with the old one needs redrawing).
+    pub(in crate::app) fn settle(&self, pane: Bounds<Pixels>) -> bool {
+        let mut view = self.view.borrow_mut();
+        view.pane = pane;
+        let size = (f32::from(pane.size.width), f32::from(pane.size.height));
+        if !view.fit_pending || size.0 <= 0. || size.1 <= 0. {
+            return false;
+        }
+        view.fit_pending = false;
+        let extent = layout::extent(&view.boxes, self.metrics.padding);
+        let fitted = Viewport::fit(extent, size);
+        let changed = fitted != view.viewport;
+        view.viewport = fitted;
+        changed
+    }
 }
 
 /// The diagram's sizes, from the theme's monospace font.
@@ -328,17 +515,11 @@ impl PgGuiApp {
     /// Lay `model` out and show it in the active tab's Model view.
     fn show_diagram(&mut self, label: String, model: DataModel, cx: &mut Context<Self>) {
         let metrics = diagram_metrics(cx);
-        let layout = layout::layout(&model, &metrics);
         let active = self.active_tab;
         let Some(tab) = self.tabs.get_mut(active) else {
             return;
         };
-        tab.result.model = Some(Rc::new(Diagram {
-            label,
-            model,
-            layout,
-            metrics,
-        }));
+        tab.result.model = Some(Rc::new(Diagram::new(label, model, metrics)));
         self.reveal_bottom_view(BottomView::Model, cx);
         cx.notify();
     }
@@ -440,4 +621,88 @@ fn update(
     })
     .ok();
     window.refresh();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data_model::{Column, Table};
+
+    const METRICS: Metrics = Metrics {
+        char_width: 8.,
+        row_height: 20.,
+        header_height: 24.,
+        padding: 10.,
+        layer_gap: 60.,
+        box_gap: 16.,
+        min_width: 100.,
+    };
+
+    /// One table, `t (id)`, at the layout's (10, 10), shown 1:1.
+    fn diagram() -> Diagram {
+        let model = DataModel {
+            tables: vec![Table {
+                oid: 1,
+                schema: "app".into(),
+                name: "t".into(),
+                columns: vec![Column {
+                    attnum: 1,
+                    name: "id".into(),
+                    data_type: "integer".into(),
+                    not_null: true,
+                    primary: true,
+                }],
+            }],
+            foreign_keys: Vec::new(),
+        };
+        Diagram::new("app.t".into(), model, METRICS)
+    }
+
+    fn origin(diagram: &Diagram) -> (f32, f32) {
+        let b = diagram.view.borrow().boxes[0];
+        (b.x, b.y)
+    }
+
+    #[test]
+    fn a_still_press_on_a_header_is_a_click() {
+        let diagram = diagram();
+        diagram.press((20., 20.));
+        assert!(!diagram.drag_to((22., 21.)));
+        assert_eq!(diagram.release(), Some(0));
+        assert_eq!(origin(&diagram), (10., 10.));
+        // Below the header it is not.
+        diagram.press((20., 40.));
+        assert_eq!(diagram.release(), None);
+    }
+
+    #[test]
+    fn dragging_a_table_moves_its_box_in_diagram_units() {
+        let diagram = diagram();
+        diagram.view.borrow_mut().viewport.zoom = 2.;
+        diagram.press((30., 30.));
+        assert!(diagram.drag_to((50., 70.)));
+        assert_eq!(origin(&diagram), (20., 30.));
+        // A drag that started on the header is not a click.
+        assert_eq!(diagram.release(), None);
+    }
+
+    #[test]
+    fn dragging_the_background_pans() {
+        let diagram = diagram();
+        diagram.press((500., 500.));
+        assert!(diagram.drag_to((480., 530.)));
+        assert_eq!(diagram.release(), None);
+        assert_eq!(diagram.view.borrow().viewport.pan, (-20., 30.));
+        assert_eq!(origin(&diagram), (10., 10.));
+    }
+
+    #[test]
+    fn a_pending_fit_settles_once_the_pane_has_a_size() {
+        let diagram = diagram();
+        assert!(!diagram.settle(Bounds::default()));
+        let pane = Bounds::new(gpui::point(px(0.), px(0.)), gpui::size(px(400.), px(300.)));
+        assert!(diagram.settle(pane));
+        assert!(!diagram.view.borrow().fit_pending);
+        assert!(!diagram.settle(pane));
+    }
 }

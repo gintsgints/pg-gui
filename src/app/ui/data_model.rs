@@ -1,25 +1,36 @@
 //! The Model view: the active tab's last drawn data model. The geometry is
-//! all [`crate::data_model::layout`]'s; this paints it — the foreign-key
-//! lines on a canvas underneath, the tables as boxes over it — in a pane
-//! that scrolls both ways, since a model is rarely the pane's shape.
+//! [`crate::data_model::layout`]'s and the drag/zoom state the
+//! [`Diagram`]'s; this paints them — the foreign-key lines on a canvas
+//! underneath, the tables as boxes over it — and wires the pointer.
+//!
+//! The canvas does all the pointer handling, through window-level mouse
+//! listeners behind its own hitbox (the way gpui-component's flame graph
+//! does), and the boxes are plain, listener-free divs: a drag that starts on
+//! a box has to keep tracking once the pointer outruns it, which an
+//! element's own move listener (hitbox-bound) would not, and a click on a
+//! header has to be told apart from a drag that starts there.
 
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Context, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    PathBuilder, Pixels, Point, StatefulInteractiveElement as _, Styled as _, Window, canvas, div,
-    point, px,
+    AnyElement, App, Context, CursorStyle, Hitbox, HitboxBehavior, Hsla, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, PathBuilder, PinchEvent,
+    Pixels, Point, ScrollEvent, Styled as _, WeakEntity, Window, canvas, div, point, px,
 };
 use gpui_component::{ActiveTheme as _, Sizable as _, button::Button, h_flex, v_flex};
 
-use crate::app::data_model::Diagram;
+use crate::app::data_model::{Diagram, Drag};
 use crate::app::{BottomView, PgGuiApp};
-use crate::data_model::layout::{Edge, Rect, Side};
+use crate::data_model::layout::{Edge, Rect, Side, Viewport};
 use crate::data_model::{Table, mermaid};
 use crate::db_tree::NodeKind;
 
-/// Length of a line's end markers (the crow's foot and the bar), in pixels.
+/// Length of a line's end markers (the crow's foot and the bar), in
+/// diagram pixels.
 const MARKER: f32 = 10.;
+
+/// Zoom step of the footer's buttons.
+const ZOOM_STEP: f32 = 1.25;
 
 impl PgGuiApp {
     pub(in crate::app) fn render_model_view(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -43,71 +54,93 @@ impl PgGuiApp {
         let tables = diagram.model.tables.len();
         let keys = diagram.model.foreign_keys.len();
         let header = format!(
-            "Data model of {} — {tables} table(s), {keys} foreign key(s) · click a table's name \
-             to open its definition",
+            "Data model of {} — {tables} table(s), {keys} foreign key(s) · drag to move a table \
+             or the view, ⌘-scroll or pinch to zoom, click a table's name to open it",
             diagram.label,
         );
         v_flex()
             .size_full()
             .p_2()
             .gap_1()
-            .child(div().text_color(cx.theme().muted_foreground).child(header))
             .child(
                 div()
-                    .id("model-scroll")
+                    .text_color(cx.theme().muted_foreground)
+                    .truncate()
+                    .child(header),
+            )
+            .child(
+                div()
+                    .relative()
                     .flex_1()
                     .min_h(px(0.))
-                    .overflow_scroll()
-                    .child(Self::render_diagram(&diagram, cx)),
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(cx.theme().radius)
+                    .child(Self::render_diagram_canvas(&diagram, cx))
+                    .children(Self::render_table_boxes(&diagram, cx)),
             )
             .child(self.render_model_footer(Some(&diagram), cx))
             .into_any_element()
     }
 
-    /// The diagram at its full size: the lines' canvas, then a box per table
-    /// placed where the layout put it.
-    fn render_diagram(diagram: &Rc<Diagram>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// The canvas under the boxes: it fits a pending diagram to the pane
+    /// once it knows the pane's size, paints the lines, and owns the pointer.
+    fn render_diagram_canvas(diagram: &Rc<Diagram>, cx: &mut Context<Self>) -> impl IntoElement {
         let line = cx.theme().muted_foreground;
-        let edges = diagram.clone();
-        div()
-            .relative()
-            .w(px(diagram.layout.width))
-            .h(px(diagram.layout.height))
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, (), window, _| {
-                        for edge in &edges.layout.edges {
-                            paint_edge(edge, bounds.origin, line, window);
-                        }
-                    },
-                )
-                .absolute()
-                .size_full(),
-            )
-            .children(
-                diagram
-                    .model
-                    .tables
-                    .iter()
-                    .zip(&diagram.layout.boxes)
-                    .enumerate()
-                    .map(|(ix, (table, rect))| {
-                        Self::render_table_box(diagram, ix, table, *rect, cx)
-                    }),
-            )
+        let app = cx.weak_entity();
+        let (settle, paint) = (diagram.clone(), diagram.clone());
+        canvas(
+            move |bounds, window, _| {
+                if settle.settle(bounds) {
+                    // This frame's boxes were placed with the old viewport.
+                    window.refresh();
+                }
+                window.insert_hitbox(bounds, HitboxBehavior::Normal)
+            },
+            move |bounds, hitbox, window, _| {
+                let viewport = paint.view.borrow().viewport;
+                for edge in &paint.view.borrow().edges {
+                    paint_edge(edge, viewport, bounds.origin, line, window);
+                }
+                set_cursor(&paint, &hitbox, bounds.origin, window);
+                listen(&paint, &hitbox, bounds.origin, &app, window);
+            },
+        )
+        .absolute()
+        .size_full()
     }
 
-    /// One table: a header with its name (which opens its definition), then
-    /// a row per column — name, type, and its PK/FK markers.
+    /// A box per table, placed and scaled by the viewport.
+    fn render_table_boxes(diagram: &Diagram, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let view = diagram.view.borrow();
+        diagram
+            .model
+            .tables
+            .iter()
+            .zip(&view.boxes)
+            .enumerate()
+            .map(|(ix, (table, rect))| {
+                Self::render_table_box(diagram, ix, table, *rect, view.viewport, cx)
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    /// One table: a header with its name, then a row per column — name,
+    /// type, and its PK/FK markers. Everything is scaled by the zoom, the
+    /// font included, so the rows stay where the lines meet them.
     fn render_table_box(
         diagram: &Diagram,
         ix: usize,
         table: &Table,
         rect: Rect,
-        cx: &mut Context<Self>,
+        viewport: Viewport,
+        cx: &App,
     ) -> impl IntoElement + use<> {
         let theme = cx.theme();
+        let zoom = viewport.zoom;
+        let scaled = |v: f32| px(v * zoom);
         let metrics = diagram.metrics;
         let seed = ix == 0;
         let referencing: Vec<i16> = diagram
@@ -117,20 +150,13 @@ impl PgGuiApp {
             .filter(|fk| fk.child == table.oid)
             .flat_map(|fk| fk.child_columns.iter().copied())
             .collect();
-        let (schema, name) = (table.schema.clone(), table.name.clone());
         let header = h_flex()
-            .id(("model-table", ix))
-            .h(px(metrics.header_height))
-            .px(px(metrics.padding))
+            .h(scaled(metrics.header_height))
+            .px(scaled(metrics.padding))
             .items_center()
             .flex_none()
             .bg(if seed { theme.accent } else { theme.secondary })
             .font_weight(gpui::FontWeight::SEMIBOLD)
-            .cursor_pointer()
-            .hover(|this| this.bg(theme.secondary_hover))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.open_object(NodeKind::TableDefinition, &schema, &name, &name, window, cx);
-            }))
             .child(div().truncate().child(table.name.clone()));
         let rows = table.columns.iter().map(|column| {
             let marker = match (column.primary, referencing.contains(&column.attnum)) {
@@ -140,10 +166,11 @@ impl PgGuiApp {
                 (false, false) => "",
             };
             h_flex()
-                .h(px(metrics.row_height))
-                .px(px(metrics.padding))
-                .gap(px(metrics.char_width))
+                .h(scaled(metrics.row_height))
+                .px(scaled(metrics.padding))
+                .gap(scaled(metrics.char_width))
                 .items_center()
+                .overflow_hidden()
                 .child(div().flex_1().truncate().child(column.name.clone()))
                 .child(
                     div()
@@ -152,45 +179,98 @@ impl PgGuiApp {
                 )
                 .child(
                     div()
-                        .w(px(metrics.char_width * 5.))
+                        .w(scaled(metrics.char_width * 5.))
                         .flex_none()
                         .text_right()
                         .text_color(theme.primary)
                         .child(marker),
                 )
         });
+        let (x, y) = viewport.to_screen((rect.x, rect.y));
         v_flex()
             .absolute()
-            .left(px(rect.x))
-            .top(px(rect.y))
-            .w(px(rect.w))
-            .h(px(rect.h))
+            .left(px(x))
+            .top(px(y))
+            .w(scaled(rect.w))
+            .h(scaled(rect.h))
             .overflow_hidden()
             .rounded(theme.radius)
             .border_1()
             .border_color(if seed { theme.primary } else { theme.border })
             .bg(theme.background)
             .font_family(theme.mono_font_family.clone())
-            .text_size(theme.mono_font_size)
+            .text_size(theme.mono_font_size * zoom)
             .child(header)
             .children(rows)
     }
 
-    /// The Model view's bottom row: Copy as Mermaid once there is a model,
-    /// then the switches to the other views.
+    /// The Model view's bottom row: the zoom and layout controls and Copy as
+    /// Mermaid once there is a model, then the switches to the other views.
     fn render_model_footer(
         &self,
         diagram: Option<&Rc<Diagram>>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        h_flex()
-            .gap_2()
-            .children(diagram.map(|diagram| {
-                let diagram = diagram.clone();
-                Button::new("model-copy-mermaid")
-                    .outline()
-                    .small()
-                    .label("Copy as Mermaid")
+        let button = |id: &'static str, label: &'static str, tooltip: &'static str| {
+            Button::new(id)
+                .outline()
+                .small()
+                .label(label)
+                .tooltip(tooltip)
+        };
+        let controls = diagram.map(|diagram| {
+            let (out, into, fit, reset) = (
+                diagram.clone(),
+                diagram.clone(),
+                diagram.clone(),
+                diagram.clone(),
+            );
+            let zoom = (diagram.view.borrow().viewport.zoom * 100.).round();
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    button("model-zoom-out", "−", "Zoom out").on_click(move |_, window, _| {
+                        out.zoom(None, 1. / ZOOM_STEP);
+                        window.refresh();
+                    }),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("{zoom}%")),
+                )
+                .child(
+                    button("model-zoom-in", "+", "Zoom in").on_click(move |_, window, _| {
+                        into.zoom(None, ZOOM_STEP);
+                        window.refresh();
+                    }),
+                )
+                .child(button("model-fit", "Fit", "Show the whole model").on_click(
+                    move |_, window, _| {
+                        fit.fit();
+                        window.refresh();
+                    },
+                ))
+                .child(
+                    button(
+                        "model-reset-layout",
+                        "Reset layout",
+                        "Put every table back where it was first drawn",
+                    )
+                    .on_click(move |_, window, _| {
+                        reset.reset_layout();
+                        window.refresh();
+                    }),
+                )
+                .child({
+                    let diagram = diagram.clone();
+                    button(
+                        "model-copy-mermaid",
+                        "Copy as Mermaid",
+                        "Copy the model as a Mermaid erDiagram",
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(mermaid(
                             &diagram.model,
@@ -200,7 +280,11 @@ impl PgGuiApp {
                             cx,
                         );
                     }))
-            }))
+                })
+        });
+        h_flex()
+            .gap_2()
+            .children(controls)
             .child(div().flex_1())
             .children(self.plan_view_button(cx))
             .child(Self::bottom_view_button(
@@ -220,12 +304,125 @@ impl PgGuiApp {
     }
 }
 
-/// One foreign key's line: a curve leaving the child box's referencing row
-/// and entering the parent box's referenced row, each end heading straight
-/// out of its side; a crow's foot at the child end when the parent can have
-/// many children, a bar there otherwise, and a bar at the parent end.
-fn paint_edge(edge: &Edge, origin: Point<Pixels>, color: Hsla, window: &mut Window) {
-    let at = |(x, y): (f32, f32)| origin + point(px(x), px(y));
+/// `position` relative to the pane at `origin`, in plain pixels.
+fn relative(position: Point<Pixels>, origin: Point<Pixels>) -> (f32, f32) {
+    let at = position - origin;
+    (f32::from(at.x), f32::from(at.y))
+}
+
+/// A grabbing hand while dragging, a pointer over a header (which opens the
+/// table), an open hand elsewhere on the pane.
+fn set_cursor(diagram: &Diagram, hitbox: &Hitbox, origin: Point<Pixels>, window: &mut Window) {
+    let style = if diagram.view.borrow().drag.is_some() {
+        CursorStyle::ClosedHand
+    } else if diagram
+        .table_at(relative(window.mouse_position(), origin))
+        .is_some_and(|(_, header)| header)
+    {
+        CursorStyle::PointingHand
+    } else {
+        CursorStyle::OpenHand
+    };
+    window.set_cursor_style(style, hitbox);
+}
+
+/// The pane's pointer handling, registered for the next frame: press and
+/// drag move a table or the view, a click on a header opens the table,
+/// scrolling pans, ⌘/ctrl-scroll and pinching zoom about the pointer. The
+/// press needs the pane under the pointer; moves and the release do not,
+/// so a drag keeps going when the pointer leaves the pane.
+fn listen(
+    diagram: &Rc<Diagram>,
+    hitbox: &Hitbox,
+    origin: Point<Pixels>,
+    app: &WeakEntity<PgGuiApp>,
+    window: &mut Window,
+) {
+    window.on_mouse_event({
+        let (diagram, hitbox) = (diagram.clone(), hitbox.clone());
+        move |event: &MouseDownEvent, phase, window: &mut Window, _: &mut App| {
+            if phase.bubble() && event.button == MouseButton::Left && hitbox.is_hovered(window) {
+                diagram.press(relative(event.position, origin));
+                window.refresh();
+            }
+        }
+    });
+    window.on_mouse_event({
+        let diagram = diagram.clone();
+        move |event: &MouseMoveEvent, phase, window: &mut Window, _: &mut App| {
+            if phase.bubble()
+                && event.pressed_button == Some(MouseButton::Left)
+                && diagram.drag_to(relative(event.position, origin))
+            {
+                window.refresh();
+            }
+        }
+    });
+    window.on_mouse_event({
+        let (diagram, app) = (diagram.clone(), app.clone());
+        move |event: &MouseUpEvent, phase, window: &mut Window, cx: &mut App| {
+            if !phase.bubble() || event.button != MouseButton::Left {
+                return;
+            }
+            let dragging = matches!(diagram.view.borrow().drag, Some(Drag::Table { .. }));
+            if let Some(ix) = diagram.release() {
+                let table = &diagram.model.tables[ix];
+                let (schema, name) = (table.schema.clone(), table.name.clone());
+                app.update(cx, |this, cx| {
+                    this.open_object(NodeKind::TableDefinition, &schema, &name, &name, window, cx);
+                })
+                .ok();
+            } else if dragging {
+                window.refresh();
+            }
+        }
+    });
+    window.on_mouse_event({
+        let (diagram, hitbox) = (diagram.clone(), hitbox.clone());
+        move |event: &ScrollEvent, phase, window: &mut Window, cx: &mut App| {
+            if !phase.bubble() || !hitbox.is_hovered(window) {
+                return;
+            }
+            let delta = event.delta.pixel_delta(px(20.));
+            let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
+            if event.modifiers.platform || event.modifiers.control {
+                let factor = (1. + dy * 0.01).clamp(0.5, 2.);
+                diagram.zoom(Some(relative(event.position, origin)), factor);
+            } else {
+                diagram.pan_by((dx, dy));
+            }
+            cx.stop_propagation();
+            window.refresh();
+        }
+    });
+    window.on_mouse_event({
+        let (diagram, hitbox) = (diagram.clone(), hitbox.clone());
+        move |event: &PinchEvent, phase, window: &mut Window, cx: &mut App| {
+            if phase.bubble() && hitbox.is_hovered(window) {
+                diagram.zoom(Some(relative(event.position, origin)), 1. + event.delta);
+                cx.stop_propagation();
+                window.refresh();
+            }
+        }
+    });
+}
+
+/// One foreign key's line, in pane pixels: a curve leaving the child box's
+/// referencing row and entering the parent box's referenced row, each end
+/// heading straight out of its side; a crow's foot at the child end when
+/// the parent can have many children, a bar there otherwise, and a bar at
+/// the parent end.
+fn paint_edge(
+    edge: &Edge,
+    viewport: Viewport,
+    origin: Point<Pixels>,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let at = |p: (f32, f32)| {
+        let (x, y) = viewport.to_screen(p);
+        origin + point(px(x), px(y))
+    };
     let (from, to) = (edge.from, edge.to);
     let (out_from, out_to) = (edge.from_side.sign(), edge.to_side.sign());
     let reach = ((to.0 - from.0).abs() / 2.).max(40.);
