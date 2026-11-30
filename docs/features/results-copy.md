@@ -7,10 +7,10 @@ on what you clicked first:
 | --- | --- |
 | A cell | That cell's value |
 | A row header | The whole row, cells joined by tabs |
-| A column header | The whole column, one value per line — the current page only |
+| A column header | The whole column, one value per line |
 
 A column copy covers the rows currently fetched, not the rows a cursor has
-not pulled yet; use **Fetch more** first, or
+not pulled yet; scroll to the end or use **Fetch more** first, or
 [export the result](export.md) instead, which re-runs the query and writes
 every row.
 

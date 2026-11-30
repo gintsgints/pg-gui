@@ -26,9 +26,13 @@ out.
 ## Cursors and Fetch more
 
 A single `SELECT` runs through a server-side cursor: only the first batch of
-rows is transferred (`fetch_size` in `config.json`, default 500) and a **Fetch
-more** button under the table pulls the next batch on demand. Nothing is
-loaded that you did not ask to see.
+rows is transferred (`fetch_size` in `config.json`, default 500). The grid is
+one continuous list that grows as you scroll: once you are within 50 rows of
+the last one fetched, the next batch is fetched in the background and
+appended to the same grid, so scrolling on meets rows that are already
+there. The count under the table reads `N+ rows` while the cursor has more,
+and a **Fetch more** button beside it pulls the next batch without
+scrolling. Nothing is loaded that you did not scroll to or ask for.
 
 Anything else that returns rows — DML with `RETURNING`, a `SELECT` inside a
 multi-statement block, a `SELECT` the cursor rejects — arrives in one piece,

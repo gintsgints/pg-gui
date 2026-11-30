@@ -119,7 +119,7 @@ impl PgGuiApp {
     }
 
     /// The results table between the result-set selector (when a run produced
-    /// more than one) and a bottom row holding the pager (when present) and
+    /// more than one) and a bottom row holding the row count and Fetch More (when present) and
     /// the Log switch button.
     pub(in crate::app) fn render_data_view(
         &self,
@@ -150,7 +150,7 @@ impl PgGuiApp {
             .child(
                 h_flex()
                     .gap_2()
-                    .children(self.render_results_pager(cx))
+                    .children(self.render_results_footer(cx))
                     .children(self.render_row_selection_count(cx))
                     .child(div().flex_1())
                     .children(self.plan_view_button(cx))
@@ -438,8 +438,8 @@ impl PgGuiApp {
             ))
     }
 
-    /// "N rows selected" beside the pager while a multi-row selection is
-    /// up, since it can span pages the grid is not showing.
+    /// "N rows selected" beside the row count while a multi-row selection
+    /// is up, since it can reach rows scrolled out of view.
     fn render_row_selection_count(
         &self,
         cx: &mut Context<Self>,
@@ -457,43 +457,18 @@ impl PgGuiApp {
         })
     }
 
-    /// The "Prev / Next / Page x of y" bar under the results table; `None`
-    /// when everything fits on one page.
-    fn render_results_pager(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let delegate = self.results.read(cx).delegate();
-        let (page, page_count, total_rows) = (
-            delegate.page(),
-            delegate.page_count(),
-            delegate.total_rows(),
-        );
+    /// The row count and Fetch More under the results table; `None` while
+    /// the grid is empty and nothing is left to fetch.
+    fn render_results_footer(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let total_rows = self.results.read(cx).delegate().total_rows();
         let has_more = self.active_has_more();
-        if page_count <= 1 && !has_more {
+        if total_rows == 0 && !has_more {
             return None;
         }
 
         Some(
             h_flex()
                 .gap_2()
-                .child(
-                    Button::new("prev-page")
-                        .outline()
-                        .small()
-                        .label("‹ Prev")
-                        .disabled(page == 0)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.change_results_page(false, cx);
-                        })),
-                )
-                .child(
-                    Button::new("next-page")
-                        .outline()
-                        .small()
-                        .label("Next ›")
-                        .disabled(page + 1 >= page_count)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.change_results_page(true, cx);
-                        })),
-                )
                 .children(has_more.then(|| {
                     Button::new("fetch-more")
                         .outline()
@@ -509,8 +484,7 @@ impl PgGuiApp {
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
                         .child(format!(
-                            "Page {} of {page_count} · {total_rows}{} rows",
-                            page + 1,
+                            "{total_rows}{} rows",
                             if has_more { "+" } else { "" }
                         )),
                 ),

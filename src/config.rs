@@ -139,12 +139,10 @@ pub struct Config {
     /// is first dragged (both panels then split the window evenly).
     #[serde(default)]
     pub editor_height: Option<f32>,
-    /// Rows shown per results page.
-    #[serde(default = "default_page_size")]
-    pub page_size: usize,
     /// Rows pulled from the server per fetch: a SELECT is run through a
     /// server-side cursor and only this many rows are transferred at a
-    /// time; Fetch More pulls the next batch.
+    /// time; scrolling near the end of the grid (or Fetch More) pulls the
+    /// next batch.
     #[serde(default = "default_fetch_size")]
     pub fetch_size: usize,
     /// Most rows kept from a result set that is not paged through a cursor
@@ -276,7 +274,6 @@ impl Default for Config {
             active_tab: 0,
             parked_tabs: BTreeMap::new(),
             editor_height: None,
-            page_size: default_page_size(),
             fetch_size: default_fetch_size(),
             max_result_rows: default_max_result_rows(),
             ai_api_key: String::new(),
@@ -306,10 +303,6 @@ fn default_true() -> bool {
 
 fn default_zoom() -> f32 {
     1.0
-}
-
-fn default_page_size() -> usize {
-    100
 }
 
 fn default_fetch_size() -> usize {

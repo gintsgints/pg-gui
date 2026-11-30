@@ -312,21 +312,6 @@ impl PgGuiApp {
             cx.propagate();
         }
     }
-
-    pub(in crate::app) fn change_results_page(&mut self, forward: bool, cx: &mut Context<Self>) {
-        self.results.update(cx, |table, cx| {
-            let moved = if forward {
-                table.delegate_mut().next_page()
-            } else {
-                table.delegate_mut().prev_page()
-            };
-            if moved {
-                table.scroll_to_row(0, cx);
-                table.refresh(cx);
-            }
-        });
-        cx.notify();
-    }
 }
 
 #[cfg(test)]

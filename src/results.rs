@@ -35,6 +35,9 @@ const STRETCH_SLACK: Pixels = px(2.);
 /// Anything longer is past `MAX_COL_WIDTH` regardless, so only this much
 /// of a value is measured.
 const MEASURE_CHARS: usize = 120;
+/// How many rows short of the last fetched one the grid starts fetching
+/// the next batch, so scrolling meets rows that are already there.
+const PREFETCH_ROWS: usize = 50;
 /// What a SQL NULL renders (and therefore measures) as.
 const NULL_TEXT: &str = "NULL";
 
@@ -116,8 +119,20 @@ impl RowClick {
     }
 }
 
-/// Table delegate holding the current query result set, displayed one
-/// page at a time.
+/// Starts fetching the next batch of rows.
+pub type FetchMore = Box<dyn Fn(&mut Window, &mut App)>;
+
+/// How the grid reaches past the rows it holds: whether the result set has
+/// more on the server, and how to start fetching it. Supplied by the owner
+/// of the table, which owns the cursor too.
+pub struct MoreRows {
+    pub available: Box<dyn Fn(&App) -> bool>,
+    pub fetch: FetchMore,
+}
+
+/// Table delegate holding the current query result set as one continuous
+/// grid, which grows as the cursor behind it is read on.
+#[derive(Default)]
 pub struct ResultsDelegate {
     columns: Vec<Column>,
     /// Each column's measured content width, kept apart from the width
@@ -126,39 +141,25 @@ pub struct ResultsDelegate {
     /// Width of the table's column viewport, as of the last frame.
     viewport: Pixels,
     rows: Vec<Vec<Option<String>>>,
-    page: usize,
-    page_size: usize,
     /// Rows picked with shift/cmd-click or select-all, as indices into the
-    /// whole result set rather than the page, so a selection can span
-    /// pages. The table itself selects one row or cell at a time; this
-    /// set lives beside that selection and is painted by `render_tr`.
+    /// result set. The table itself selects one row or cell at a time;
+    /// this set lives beside that selection and is painted by `render_tr`.
     selected_rows: BTreeSet<usize>,
     /// Where a shift-click range starts: the row last clicked without
     /// shift, as a result-set index.
     anchor: Option<usize>,
+    /// Scrolling to within [`PREFETCH_ROWS`] of the last row fetches the
+    /// next batch through this, as Fetch More would.
+    more: Option<MoreRows>,
 }
 
 impl ResultsDelegate {
-    /// `page_size` is the number of rows shown per page (from the config;
-    /// clamped to at least 1).
-    pub fn new(page_size: usize) -> Self {
-        Self {
-            columns: Vec::new(),
-            fitted: Vec::new(),
-            viewport: px(0.),
-            rows: Vec::new(),
-            page: 0,
-            page_size: page_size.max(1),
-            selected_rows: BTreeSet::new(),
-            anchor: None,
-        }
-    }
-
-    /// Change the rows-per-page (e.g. after a config reload), keeping the
-    /// current page within the new page count.
-    pub fn set_page_size(&mut self, page_size: usize) {
-        self.page_size = page_size.max(1);
-        self.page = self.page.min(self.page_count() - 1);
+    /// Fetch the next batch automatically as the grid is scrolled towards
+    /// its last row.
+    #[must_use]
+    pub fn with_more_rows(mut self, more: MoreRows) -> Self {
+        self.more = Some(more);
+        self
     }
 
     pub fn set_data(&mut self, columns: Vec<String>, rows: Vec<Vec<Option<String>>>, cx: &App) {
@@ -168,14 +169,13 @@ impl ResultsDelegate {
             .map(|(ix, name)| Column::new(format!("col-{ix}"), name))
             .collect();
         self.rows = rows;
-        self.page = 0;
         self.selected_rows.clear();
         self.anchor = None;
         self.measure_columns(false, cx);
     }
 
-    /// Append a fetched batch to the current result set, keeping the
-    /// current page so the user continues from where they were.
+    /// Append a fetched batch to the end of the current result set; the
+    /// scroll position stays where the user has it.
     pub fn append_rows(&mut self, rows: Vec<Vec<Option<String>>>, cx: &App) {
         // A set shorter than the sample was sized on an incomplete one, so
         // the fetched rows can still widen a column.
@@ -259,44 +259,11 @@ impl ResultsDelegate {
         self.rows.len()
     }
 
-    pub fn page(&self) -> usize {
-        self.page
-    }
-
-    pub fn page_count(&self) -> usize {
-        self.rows.len().div_ceil(self.page_size).max(1)
-    }
-
-    /// Go to the next page. Returns false when already on the last page.
-    pub fn next_page(&mut self) -> bool {
-        if self.page + 1 < self.page_count() {
-            self.page += 1;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Go to the previous page. Returns false when already on the first page.
-    pub fn prev_page(&mut self) -> bool {
-        if self.page > 0 {
-            self.page -= 1;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn page_start(&self) -> usize {
-        self.page * self.page_size
-    }
-
-    /// Update the row selection for a left mouse-down on row `row_ix` of
-    /// the current page: shift takes the range from the anchor, cmd/ctrl
+    /// Update the row selection for a left mouse-down on `row`:
+    /// shift takes the range from the anchor, cmd/ctrl
     /// toggles the row, and a plain click drops the selection back to the
     /// table's own single row/cell and re-anchors.
-    fn click_row(&mut self, row_ix: usize, click: RowClick) {
-        let row = self.page_start() + row_ix;
+    fn click_row(&mut self, row: usize, click: RowClick) {
         if row >= self.rows.len() {
             return;
         }
@@ -322,7 +289,7 @@ impl ResultsDelegate {
         }
     }
 
-    /// Select every row of the result set, across all pages.
+    /// Select every row of the result set.
     pub fn select_all_rows(&mut self) {
         self.selected_rows = (0..self.rows.len()).collect();
     }
@@ -360,11 +327,11 @@ impl ResultsDelegate {
         )
     }
 
-    /// The value of a cell on the current page, `None` for a SQL NULL (or a
+    /// The value of a cell, `None` for a SQL NULL (or a
     /// row/column outside the result set).
     fn cell_value(&self, row_ix: usize, col_ix: usize) -> Option<String> {
         self.rows
-            .get(self.page_start() + row_ix)
+            .get(row_ix)
             .and_then(|r| r.get(col_ix))
             .cloned()
             .flatten()
@@ -377,10 +344,7 @@ impl TableDelegate for ResultsDelegate {
     }
 
     fn rows_count(&self, _: &App) -> usize {
-        self.rows
-            .len()
-            .saturating_sub(self.page_start())
-            .min(self.page_size)
+        self.rows.len()
     }
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
@@ -417,7 +381,7 @@ impl TableDelegate for ResultsDelegate {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> Stateful<Div> {
-        let selected = self.selected_rows.contains(&(self.page_start() + row_ix));
+        let selected = self.selected_rows.contains(&row_ix);
         div()
             .id(("row", row_ix))
             .when(selected, |tr| tr.bg(cx.theme().tokens.table_active))
@@ -444,6 +408,20 @@ impl TableDelegate for ResultsDelegate {
         }
     }
 
+    fn has_more(&self, cx: &App) -> bool {
+        self.more.as_ref().is_some_and(|more| (more.available)(cx))
+    }
+
+    fn load_more_threshold(&self) -> usize {
+        PREFETCH_ROWS
+    }
+
+    fn load_more(&mut self, window: &mut Window, cx: &mut Context<TableState<Self>>) {
+        if let Some(more) = &self.more {
+            (more.fetch)(window, cx);
+        }
+    }
+
     /// Copy/export text of a cell. A NULL copies as the empty string, so a
     /// pasted value is the value itself and never the word "NULL".
     fn cell_text(&self, row_ix: usize, col_ix: usize, _: &App) -> String {
@@ -455,12 +433,13 @@ impl TableDelegate for ResultsDelegate {
 mod tests {
     use super::*;
 
-    fn delegate(rows: usize, page_size: usize) -> ResultsDelegate {
-        let mut delegate = ResultsDelegate::new(page_size);
-        delegate.rows = (0..rows)
-            .map(|ix| vec![Some(ix.to_string()), None])
-            .collect();
-        delegate
+    fn delegate(rows: usize) -> ResultsDelegate {
+        ResultsDelegate {
+            rows: (0..rows)
+                .map(|ix| vec![Some(ix.to_string()), None])
+                .collect(),
+            ..ResultsDelegate::default()
+        }
     }
 
     fn selected(delegate: &ResultsDelegate) -> Vec<usize> {
@@ -469,7 +448,7 @@ mod tests {
 
     #[test]
     fn shift_click_takes_range_from_anchor() {
-        let mut delegate = delegate(10, 100);
+        let mut delegate = delegate(10);
         delegate.click_row(5, RowClick::Plain);
         assert_eq!(selected(&delegate), Vec::<usize>::new());
         delegate.click_row(2, RowClick::Extend);
@@ -480,7 +459,7 @@ mod tests {
 
     #[test]
     fn secondary_click_toggles_and_keeps_anchor_row() {
-        let mut delegate = delegate(10, 100);
+        let mut delegate = delegate(10);
         delegate.click_row(1, RowClick::Plain);
         delegate.click_row(4, RowClick::Toggle);
         assert_eq!(selected(&delegate), [1, 4]);
@@ -491,15 +470,13 @@ mod tests {
     }
 
     #[test]
-    fn selection_spans_pages_and_copies_every_row() {
-        let mut delegate = delegate(5, 2);
+    fn select_all_copies_every_row() {
+        let mut delegate = delegate(5);
         delegate.click_row(1, RowClick::Plain);
-        assert!(delegate.next_page());
-        delegate.click_row(1, RowClick::Extend);
+        delegate.click_row(3, RowClick::Extend);
         assert_eq!(selected(&delegate), [1, 2, 3]);
-        // A click past the last row of a short page is ignored.
-        assert!(delegate.next_page());
-        delegate.click_row(1, RowClick::Plain);
+        // A click past the last row is ignored.
+        delegate.click_row(7, RowClick::Plain);
         assert_eq!(selected(&delegate), [1, 2, 3]);
 
         delegate.select_all_rows();

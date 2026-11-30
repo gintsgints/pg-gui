@@ -198,7 +198,7 @@ or `F1` (Linux) in the app to see this list in a dialog. On Linux, `cmd` is
 | `cmd-3` | Show or hide the results panel |
 | `cmd-c` (results grid) | Copy the selected cell, row or column |
 | `shift-click` / `cmd-click` (results grid) | Select a range of rows / toggle one row |
-| `cmd-a` (results grid) | Select every result row, across all pages |
+| `cmd-a` (results grid) | Select every result row fetched so far |
 | `escape` (results grid) | Clear the row selection |
 | `cmd-shift-d` | Start debugging a routine |
 | `F10` / `F11` | Step over / step into |

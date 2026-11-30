@@ -27,7 +27,7 @@ use gpui_component::{
 #[cfg(not(target_os = "macos"))]
 use gpui_component::menu::AppMenuBar;
 
-use crate::results::ResultsDelegate;
+use crate::results::{MoreRows, ResultsDelegate};
 use crate::{config, db, db_tree, debug, definitions, file_tree, lsp, snippets, statement};
 
 mod compare;
@@ -612,7 +612,7 @@ impl PgGuiApp {
 
         let (tabs, next_tab_id) = Self::build_initial_tabs(&config, window, cx);
 
-        let results = Self::build_results(config.page_size, window, cx);
+        let results = Self::build_results(window, cx);
         let resizable_state = cx.new(|_| ResizableState::default());
         let (sidebar_state, tree_state, file_filter_input) = Self::build_file_browser(window, cx);
         let (db_sidebar_state, db_tree_state, db_filter_input) = Self::build_db_browser(window, cx);
@@ -753,14 +753,31 @@ impl PgGuiApp {
 
     /// The results grid. Cell selection makes a single value pickable (by
     /// click or arrow keys) so `CopyCell` has something to copy; the
-    /// row-header gutter it adds on the left selects whole rows.
+    /// row-header gutter it adds on the left selects whole rows. Scrolling
+    /// to within 50 rows of the last one runs Fetch More on the active tab's
+    /// cursor, unless that tab is already busy.
     fn build_results(
-        page_size: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TableState<ResultsDelegate>> {
+        let weak_this = cx.weak_entity();
+        let fetch_this = weak_this.clone();
+        let more = MoreRows {
+            available: Box::new(move |cx| {
+                weak_this.upgrade().is_some_and(|this| {
+                    let this = this.read(cx);
+                    this.active_has_more() && !this.active_running()
+                })
+            }),
+            fetch: Box::new(move |window, cx| {
+                fetch_this
+                    .update(cx, |this, cx| this.fetch_more_rows(window, cx))
+                    .ok();
+            }),
+        };
         cx.new(|cx| {
-            TableState::new(ResultsDelegate::new(page_size), window, cx).cell_selectable(true)
+            TableState::new(ResultsDelegate::default().with_more_rows(more), window, cx)
+                .cell_selectable(true)
         })
     }
 
@@ -1316,14 +1333,6 @@ impl PgGuiApp {
             || self.config.constant_case != old.constant_case
         {
             self.restart_lsp(cx);
-        }
-
-        if self.config.page_size != old.page_size {
-            let page_size = self.config.page_size;
-            self.results.update(cx, |table, cx| {
-                table.delegate_mut().set_page_size(page_size);
-                table.refresh(cx);
-            });
         }
 
         if (self.config.zoom - old.zoom).abs() > f32::EPSILON {
