@@ -35,7 +35,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "cmd-e / cmd-shift-e",
         "Explain the statement / explain it with ANALYZE (runs it)",
     ),
-    ("cmd-i / ctrl-space", "AI-complete SQL at the cursor"),
+    (
+        "cmd-i / ctrl-space",
+        "AI: fix or change the SQL at the cursor",
+    ),
     ("cmd-shift-f", "Format the script"),
     ("cmd-/", "Comment or uncomment the line / selection"),
     (
@@ -60,7 +63,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "cmd-a",
-        "Select every result row (all pages; or click the grid's top-left corner)",
+        "Select every result row fetched so far (or click the grid's top-left corner)",
     ),
     ("escape", "Clear the result row selection"),
     ("cmd-shift-d", "Start debugging a routine"),
@@ -88,7 +91,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "ctrl-e / ctrl-shift-e",
         "Explain the statement / explain it with ANALYZE (runs it)",
     ),
-    ("ctrl-i / ctrl-space", "AI-complete SQL at the cursor"),
+    (
+        "ctrl-i / ctrl-space",
+        "AI: fix or change the SQL at the cursor",
+    ),
     ("ctrl-shift-f", "Format the script"),
     ("ctrl-/", "Comment or uncomment the line / selection"),
     (
@@ -116,7 +122,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "ctrl-a",
-        "Select every result row (all pages; or click the grid's top-left corner)",
+        "Select every result row fetched so far (or click the grid's top-left corner)",
     ),
     ("escape", "Clear the result row selection"),
     ("ctrl-shift-d", "Start debugging a routine"),
