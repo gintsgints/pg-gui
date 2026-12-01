@@ -184,7 +184,7 @@ or `F1` (Linux) in the app to see this list in a dialog. On Linux, `cmd` is
 | --- | --- |
 | `cmd-enter` / `ctrl-enter` | Run the selection or the statement at the cursor |
 | `cmd-shift-enter` / `ctrl-shift-enter` | Run the scripts selected in the files panel |
-| `cmd-i` / `ctrl-space` | AI complete at cursor |
+| `cmd-i` / `ctrl-space` | AI: fix or change the SQL at the cursor |
 | `cmd-e` / `cmd-shift-e` | Explain the statement / explain it with ANALYZE (runs it) |
 | `cmd-shift-f` | Format the script |
 | `cmd-/` | Comment or uncomment the line / selection |
