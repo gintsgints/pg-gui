@@ -1,5 +1,32 @@
 # Changelog
 
+## v0.11.0
+
+### New features
+
+- **Data model** — draw the tables around a table and their foreign keys in the bottom panel, or copy them as Mermaid; from a table row's "⇄" or right-click menu in the object browser
+- **Data model dialog** — pick direction, depth and tables; mark lookup tables "link only" to show them as tags instead of boxes
+- **Interactive drawing** — drag tables, pan and zoom, "+N" to grow the drawing around a table, Fit / Reset layout, Export SVG…
+- **Compare Schemas** (Connection ▸ Compare Schemas…) — generate the script that makes this connection's schemas match another saved connection's, Additive or Full, narrowed by object type
+- **AI fix** (`cmd-i`) — a statement with errors gets a proposed correction
+- **Ask AI** (`cmd-i`) — without errors, describe a change and the statement (or selection) is rewritten; every AI edit is shown as a diff to Apply or Dismiss
+- **Continuous results grid** — scrolling fetches the next rows ahead of time; no more pages
+- **Row numbers** — the results grid numbers its rows in the left gutter
+- **Object browser icons** — schemas, tables and object-type folders carry an icon for their kind
+
+### Fixes
+
+- Escape dismisses hover and diagnostic popovers in the editor
+- A run's log is kept when its tab is closed mid-run
+- The debugger explains a missing `pldbgapi` extension before starting
+- The debugger reaches `pldbgapi` when the connection sets its own `search_path`
+
+### Other
+
+- Feature pages for Data model and Compare Schemas; AI completion page rewritten
+- Second sample database for trying Compare Schemas; SQL seed nested under a database folder
+- End-to-end coverage for Compare Schemas, Fetch more, the message log and the debugger's `search_path`; text lookup retries on a point-size capture
+
 ## v0.10.0
 
 ### New features
