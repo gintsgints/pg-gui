@@ -559,6 +559,7 @@ pub enum Button {
 
 /// A run of text [`App::text_runs`] recognised: what it reads and its box,
 /// in points from the main window's top-left corner.
+#[derive(Clone)]
 pub struct TextRun {
     pub text: String,
     pub x: f64,
@@ -1163,9 +1164,30 @@ impl App {
     /// contents, so a dialog's labels have no other way out. Boxes are in
     /// points from the window's top-left corner.
     pub fn text_runs(&self) -> Vec<TextRun> {
+        self.recognise_text(false)
+    }
+
+    /// [`App::text_runs`], read off the capture as taken (Retina pixels) or
+    /// scaled down to the window's size in points. Neither reading is a
+    /// superset of the other: at full resolution Vision can drop whole runs
+    /// of a window — over a results grid it missed the footer, the status
+    /// bar and the editor alike — which the point-size copy reads; see
+    /// [`App::find_run`].
+    fn recognise_text(&self, point_size: bool) -> Vec<TextRun> {
         let (_, _, width, height) = self.window_frame();
         let shot = self.dir.join("text-runs.png");
         assert!(self.screenshot(&shot), "capture the window");
+        if point_size {
+            let scaled = Command::new("sips")
+                .args(["--resampleWidth", &format!("{width:.0}")])
+                .arg(&shot)
+                .arg("--out")
+                .arg(&shot)
+                .stdout(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success());
+            assert!(scaled, "scale the capture to the window's size");
+        }
         let path = shot.to_str().expect("utf-8 temp path");
         // Vision's boxes are normalised, origin at the bottom left; one
         // tab-separated run per line.
@@ -1211,21 +1233,34 @@ impl App {
     /// The middle of the first run of text in the window that `matches`,
     /// in points from its top-left corner.
     pub fn find_text(&self, matches: impl Fn(&str) -> bool) -> Option<(f64, f64)> {
-        self.text_runs()
-            .into_iter()
-            .find(|run| matches(&run.text))
+        self.find_run(matches)
+            .ok()
             .map(|run| (run.x + run.width / 2., run.y + run.height / 2.))
+    }
+
+    /// The first run of text that `matches`, looked for in the full-resolution
+    /// capture and then, if it is not there, in the point-size one (see
+    /// [`App::recognise_text`]). On a miss, every run either reading found.
+    fn find_run(&self, matches: impl Fn(&str) -> bool) -> Result<TextRun, Vec<TextRun>> {
+        let mut seen = Vec::new();
+        for point_size in [false, true] {
+            let runs = self.recognise_text(point_size);
+            if let Some(run) = runs.iter().find(|run| matches(&run.text)) {
+                return Ok(run.clone());
+            }
+            seen.extend(runs);
+        }
+        Err(seen)
     }
 
     /// Click the middle of the first run of text that `matches` — a dialog's
     /// button, checkbox or radio label, which GPUI gives no other address.
     /// Panics, listing what was recognised, when nothing matches.
     pub fn click_text(&mut self, what: &str, matches: impl Fn(&str) -> bool) {
-        let runs = self.text_runs();
-        let Some(run) = runs.iter().find(|run| matches(&run.text)) else {
+        let run = self.find_run(matches).unwrap_or_else(|runs| {
             let seen: Vec<&str> = runs.iter().map(|run| run.text.as_str()).collect();
             panic!("no text in the window matches {what}; recognised: {seen:?}");
-        };
+        });
         let (x, y) = (run.x + run.width / 2., run.y + run.height / 2.);
         self.click_at(Button::Left, x, y);
     }
