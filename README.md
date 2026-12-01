@@ -24,6 +24,10 @@ A small desktop app for editing and executing PostgreSQL scripts, built with
   runnable `INSERT` script
 - **[Database object browser](docs/features/object-browser.md)** — `cmd-1` for
   schemas, tables, views, routines, sequences and types
+- **[Data model](docs/features/data-model.md)** — draw the tables around a
+  table and their foreign keys, or copy them as Mermaid; export SVG
+- **[Compare Schemas](docs/features/compare-schemas.md)** — generate the script
+  that makes this connection's schemas match another's
 - **[Go to Definition](docs/features/go-to-definition.md)** — cmd-click a name
   in the editor to open its source
 - **[Query plan flame graph](docs/features/query-plan.md)** — `cmd-e`, or
@@ -44,8 +48,9 @@ A small desktop app for editing and executing PostgreSQL scripts, built with
   `cmd-shift-enter` for a batch that stops at the first failure
 - **[Themes](docs/features/themes.md)** — Catppuccin Mocha and Latte, or
   follow the system
-- **[AI completion](docs/features/ai-completion.md)** (optional) — complete
-  the SQL at the cursor with the Claude API
+- **[AI completion](docs/features/ai-completion.md)** (optional) — fix a
+  statement with errors, or change it on request, with the Claude API; every
+  edit is shown as a diff to apply or dismiss
 
 ## Running
 
@@ -166,7 +171,7 @@ export ANTHROPIC_API_KEY=sk-ant-...
 cargo run
 ```
 
-Place the cursor where you want a completion and press `cmd-i`. Model and
+Place the cursor in a statement (or select some SQL) and press `cmd-i`. Model and
 prompt settings are in [docs/features/ai-completion.md](docs/features/ai-completion.md).
 
 ## Keybindings
