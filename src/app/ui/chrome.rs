@@ -217,16 +217,19 @@ impl PgGuiApp {
                     .child(self.render_session_toolbar(cx)),
             )
             .children(self.tabs.iter().enumerate().map(|(ix, _)| {
-                Tab::new().label(self.tab_title(ix)).suffix(
-                    Button::new(("close-tab", ix))
-                        .ghost()
-                        .xsmall()
-                        .label("×")
-                        .tooltip("Close tab")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.request_close_tab(ix, window, cx);
-                        })),
-                )
+                let close = Button::new(("close-tab", ix))
+                    .ghost()
+                    .xsmall()
+                    .label("×")
+                    .tooltip("Close tab")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.request_close_tab(ix, window, cx);
+                    }));
+                Tab::new().label(self.tab_title(ix)).suffix(tab_suffix(
+                    close,
+                    ix == self.active_tab,
+                    cx,
+                ))
             }))
     }
 
@@ -405,4 +408,40 @@ fn clipped_tabs(scroll: &ScrollHandle, count: usize) -> Vec<usize> {
             })
         })
         .collect()
+}
+
+/// Height of a small `TabBar`'s tab (gpui-component's `TabVariant::Tab` at
+/// `Size::Small`), which the active-tab marker needs to reach the tab's top.
+const SMALL_TAB_HEIGHT: gpui::Pixels = px(24.);
+
+/// Thickness of the line drawn along the active tab's top edge.
+const ACTIVE_TAB_MARK: gpui::Pixels = px(2.);
+
+/// A tab's close button, plus — on the active tab — a line along its top
+/// edge as a second marker beside the selected background.
+///
+/// `Tab` applies its selected style after any style given to it, borders
+/// included, so the line cannot be a top border. It is drawn from the suffix
+/// instead, the one slot every tab already has: the suffix is as tall as the
+/// tab, so `top_0` is the tab's top, and the line runs far to the left from
+/// the tab's right edge, where the tab's own `overflow_hidden` trims it to
+/// exactly the tab's width.
+fn tab_suffix(close: Button, active: bool, cx: &Context<PgGuiApp>) -> impl IntoElement + use<> {
+    div()
+        .relative()
+        .h(SMALL_TAB_HEIGHT)
+        .flex()
+        .items_center()
+        .child(close)
+        .when(active, |this| {
+            this.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .w(px(4000.))
+                    .h(ACTIVE_TAB_MARK)
+                    .bg(cx.theme().primary),
+            )
+        })
 }
