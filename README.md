@@ -57,10 +57,6 @@ A small desktop app for editing and executing PostgreSQL scripts, built with
 
 ## Running
 
-For a guided tour of every feature against the sample database, see
-[scenario.md](scenario.md).
-
-
 ```sh
 cargo run
 ```
