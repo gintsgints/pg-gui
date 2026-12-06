@@ -28,6 +28,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "Run the selection or the statement at the cursor",
     ),
     (
+        "cmd-option-enter",
+        "Run, always asking for the $n parameter values",
+    ),
+    (
         "cmd-shift-enter",
         "Run the scripts selected in the files panel",
     ),
@@ -82,6 +86,10 @@ const COMMANDS: &[(&str, &str)] = &[
     (
         "ctrl-enter",
         "Run the selection or the statement at the cursor",
+    ),
+    (
+        "ctrl-alt-enter",
+        "Run, always asking for the $n parameter values",
     ),
     (
         "ctrl-shift-enter",

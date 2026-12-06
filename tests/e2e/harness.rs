@@ -264,6 +264,16 @@ impl Schema {
             .unwrap_or_else(|err| panic!("e2e database: {err}"))
     }
 
+    /// The single text value `sql` selects (`{schema}` replaced by the
+    /// schema's name); `None` for SQL NULL.
+    pub fn text_value(&mut self, sql: &str) -> Option<String> {
+        let sql = sql.replace("{schema}", &self.name);
+        self.client
+            .query_one(&sql, &[])
+            .and_then(|row| row.try_get(0))
+            .unwrap_or_else(|err| panic!("e2e database: {err}\nsql: {sql}"))
+    }
+
     /// Number of rows in the schema's table `table`.
     pub fn row_count(&mut self, table: &str) -> i64 {
         let sql = format!("select count(*) from {}.{table}", self.name);
@@ -485,6 +495,8 @@ fn scratch_dir() -> PathBuf {
 pub enum Mod {
     Cmd,
     Shift,
+    /// Option on a Mac keyboard; gpui's `alt`.
+    Alt,
 }
 
 impl Mod {
@@ -492,6 +504,7 @@ impl Mod {
         match self {
             Mod::Cmd => "command down",
             Mod::Shift => "shift down",
+            Mod::Alt => "option down",
         }
     }
 
@@ -501,6 +514,7 @@ impl Mod {
         match self {
             Mod::Cmd => 0x10_0000,
             Mod::Shift => 0x2_0000,
+            Mod::Alt => 0x8_0000,
         }
     }
 }

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use postgres::error::{DbError, ErrorPosition};
 use postgres::{Client, NoTls, SimpleQueryMessage, SimpleQueryRow};
 
-use crate::{export, statement};
+use crate::{export, params, statement};
 
 /// How long a connection attempt may take before it fails, so an
 /// unreachable server errors out quickly instead of hanging on the
@@ -343,7 +343,7 @@ fn changes_schema(statement: &str) -> bool {
 
 /// The statements of `sql`, dropping segments that hold nothing but stray
 /// semicolons and whitespace.
-fn statement_ranges(sql: &str) -> Vec<Range<usize>> {
+pub(crate) fn statement_ranges(sql: &str) -> Vec<Range<usize>> {
     statement::ranges(sql)
         .into_iter()
         .filter(|range| {
@@ -435,6 +435,23 @@ impl Session {
         autocommit: bool,
         progress: &Progress,
     ) -> Result<RunResult, String> {
+        self.run_bound(sql, &[], limits, autocommit, progress)
+    }
+
+    /// [`Self::run`] with parameter values: `bindings[i]` holds the values
+    /// for the `i`th statement of [`statement_ranges`]`(sql)` (`None`, or a
+    /// short slice, for a statement without parameters). Each bound
+    /// statement is sent with its `$n` replaced by literals, while its log
+    /// line, result label and DDL check keep the text as written; the values
+    /// follow on a `params:` line, and an error position is mapped back.
+    pub fn run_bound(
+        &mut self,
+        sql: &str,
+        bindings: &[Option<params::Binding>],
+        limits: RowLimits,
+        autocommit: bool,
+        progress: &Progress,
+    ) -> Result<RunResult, String> {
         self.end_cursor()?;
         if !autocommit && self.txn.is_none() {
             self.client
@@ -462,7 +479,15 @@ impl Session {
                     total: ranges.len(),
                 },
             );
-            match self.run_statement(n + 1, &sql[range.clone()], paged, limits.max_rows, progress) {
+            let binding = bindings.get(n).and_then(Option::as_ref);
+            match self.run_statement(
+                n + 1,
+                &sql[range.clone()],
+                binding,
+                paged,
+                limits.max_rows,
+                progress,
+            ) {
                 Ok(left_open) => more = left_open,
                 Err(error) => {
                     if wrap {
@@ -502,18 +527,31 @@ impl Session {
         &mut self,
         n: usize,
         statement: &str,
+        binding: Option<&params::Binding>,
         paged: Option<usize>,
         max_rows: Option<usize>,
         progress: &Progress,
     ) -> Result<bool, String> {
         let started = Instant::now();
+        let substituted = binding.map(|b| b.apply(statement)).transpose()?;
+        let sent = substituted.as_ref().map_or(statement, |s| s.sql.as_str());
         let run = match paged {
-            Some(batch_size) => self.run_paged(statement, batch_size, max_rows),
+            Some(batch_size) => self.run_paged(sent, batch_size, max_rows),
             None => self
                 .client
-                .simple_query(statement)
+                .simple_query(sent)
                 .map(|results| (collect_outcome(results, max_rows), false))
                 .map_err(|e| describe(&e)),
+        };
+        // The values go on their own line under the statement's, in the
+        // server log's notation, so they can be pasted back as a
+        // `Parameters:` comment.
+        let params_line = binding.map(|b| format!("   params: {}", b.notation()));
+        let run = match (run, binding, &substituted) {
+            (Err(error), Some(binding), Some(substituted)) => {
+                Err(binding.remap_error(substituted, &error))
+            }
+            (run, ..) => run,
         };
         // Whatever the statement raised on its way through — including a
         // statement that then failed — belongs above its log line.
@@ -531,6 +569,9 @@ impl Session {
                     progress,
                     RunEvent::Log(log_line(n, statement, &summary, started.elapsed())),
                 );
+                if let Some(line) = params_line {
+                    send(progress, RunEvent::Log(line));
+                }
                 return Err(error);
             }
         };
@@ -543,6 +584,9 @@ impl Session {
             progress,
             RunEvent::Log(log_line(n, statement, &summary, started.elapsed())),
         );
+        if let Some(line) = params_line {
+            send(progress, RunEvent::Log(line));
+        }
         if !outcome.columns.is_empty() {
             send(
                 progress,
@@ -1551,8 +1595,17 @@ mod tests {
         sql: &str,
         limits: RowLimits,
     ) -> Result<Run, (String, Vec<String>)> {
+        run_bound(session, sql, &[], limits)
+    }
+
+    fn run_bound(
+        session: &mut Session,
+        sql: &str,
+        bindings: &[Option<crate::params::Binding>],
+        limits: RowLimits,
+    ) -> Result<Run, (String, Vec<String>)> {
         let (tx, rx) = futures::channel::mpsc::unbounded();
-        let result = session.run(sql, limits, true, &tx);
+        let result = session.run_bound(sql, bindings, limits, true, &tx);
         drop(tx);
         let mut log = Vec::new();
         let mut notices = Vec::new();
@@ -1679,6 +1732,50 @@ mod tests {
         // A set under the cap is whole and says nothing.
         assert_eq!(ran.sets[0].truncated_from, None);
         assert!(!ran.log[0].contains("truncated"), "{:?}", ran.log);
+    }
+
+    /// Parameter values are substituted per statement: the log keeps the
+    /// `$n` text and adds a `params:` line, and an error inside a value names
+    /// the parameter instead of a position in text the user never wrote.
+    #[test]
+    #[ignore = "requires the docker compose database on localhost:5433"]
+    fn bound_parameters_are_substituted_logged_and_blamed() {
+        use crate::params::{self, Binding, Value};
+
+        let mut session = Session::connect(CONN).unwrap();
+        let limits = RowLimits {
+            batch_size: 50,
+            max_rows: None,
+        };
+        let sql =
+            "-- @param $1 day date\nSELECT $1 + 1 AS next, $2::text AS t;\nSELECT $1 AS other;";
+        let statements: Vec<String> = statement_ranges(sql)
+            .into_iter()
+            .map(|r| sql[r].to_string())
+            .collect();
+        let first = params::fields(&statements[0], |_| None);
+        let mut one = Binding::default();
+        one.set(&first[0], Value::Text("2025-06-30".into()));
+        one.set(&first[1], Value::Text("it's".into()));
+        let second = params::fields(&statements[1], |_| None);
+        let mut two = Binding::default();
+        two.set(&second[0], Value::Sql("40 + 2".into()));
+
+        let ran = run_bound(&mut session, sql, &[Some(one), Some(two)], limits).unwrap();
+        assert_eq!(ran.sets[0].rows[0][0].as_deref(), Some("2025-07-01"));
+        assert_eq!(ran.sets[0].rows[0][1].as_deref(), Some("it's"));
+        assert_eq!(ran.sets[1].rows[0][0].as_deref(), Some("42"));
+        assert!(ran.log[0].contains("$1 + 1"), "{:?}", ran.log);
+        assert_eq!(ran.log[1], "   params: $1 = '2025-06-30', $2 = 'it''s'");
+        assert_eq!(ran.log[3], "   params: $1 = (40 + 2)");
+
+        let mut bad = Binding::default();
+        bad.set(&first[0], Value::Text("2025-13-01".into()));
+        bad.set(&first[1], Value::Null);
+        let (error, log) =
+            run_bound(&mut session, &statements[0], &[Some(bad)], limits).unwrap_err();
+        assert!(error.contains("In parameter $1 (day)"), "{error}");
+        assert_eq!(log[1], "   params: $1 = '2025-13-01', $2 = NULL");
     }
 
     /// DDL outside a transaction is reported by the run; inside one, only by

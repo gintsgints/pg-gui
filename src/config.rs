@@ -4,6 +4,21 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
+use crate::params;
+
+/// Most remembered parameter values kept across all scopes; the least
+/// recently used go first.
+const PARAM_VALUES_CAP: usize = 500;
+
+/// A parameter value remembered from a confirmed Run with Parameters dialog
+/// (`docs/params/DESIGN.md` §9), with a stamp ordering it for pruning.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RememberedParam {
+    pub value: params::Value,
+    /// Higher is more recent: one more than the highest stamp so far.
+    pub used: u64,
+}
+
 /// One editor tab: the buffer text (unsaved edits included) and the file
 /// it was opened from or saved to, if any.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -135,6 +150,12 @@ pub struct Config {
     /// back when it is selected again.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parked_tabs: BTreeMap<String, Vec<ParkedTab>>,
+    /// Parameter values remembered from the Run with Parameters dialog, by
+    /// scope (`file:<path>` for a file-backed tab, `untitled:<connection
+    /// key>` for untitled ones) and then by [`params::memory_key`]. Capped
+    /// at [`PARAM_VALUES_CAP`] entries in all.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub param_values: BTreeMap<String, BTreeMap<String, RememberedParam>>,
     /// Height of the SQL editor panel in pixels; `None` until the divider
     /// is first dragged (both panels then split the window evenly).
     #[serde(default)]
@@ -262,6 +283,51 @@ pub enum CaseStyle {
     Upper,
 }
 
+impl Config {
+    /// The value remembered for `key` in `scope`.
+    pub fn remembered_param(&self, scope: &str, key: &str) -> Option<params::Value> {
+        self.param_values
+            .get(scope)?
+            .get(key)
+            .map(|remembered| remembered.value.clone())
+    }
+
+    /// Remember `values` (keyed by [`params::memory_key`]) in `scope` as the
+    /// most recent ones, then drop the least recently used past the cap.
+    pub fn remember_params(
+        &mut self,
+        scope: &str,
+        values: impl IntoIterator<Item = (String, params::Value)>,
+    ) {
+        let latest = self
+            .param_values
+            .values()
+            .flat_map(BTreeMap::values)
+            .map(|remembered| remembered.used)
+            .max()
+            .unwrap_or(0);
+        let entries = self.param_values.entry(scope.to_string()).or_default();
+        for ((key, value), used) in values.into_iter().zip(latest + 1..) {
+            entries.insert(key, RememberedParam { value, used });
+        }
+        let total: usize = self.param_values.values().map(BTreeMap::len).sum();
+        if total > PARAM_VALUES_CAP {
+            let mut stamps: Vec<u64> = self
+                .param_values
+                .values()
+                .flat_map(BTreeMap::values)
+                .map(|remembered| remembered.used)
+                .collect();
+            stamps.sort_unstable();
+            let oldest_kept = stamps[total - PARAM_VALUES_CAP];
+            for entries in self.param_values.values_mut() {
+                entries.retain(|_, remembered| remembered.used >= oldest_kept);
+            }
+            self.param_values.retain(|_, entries| !entries.is_empty());
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -273,6 +339,7 @@ impl Default for Config {
             tabs: Vec::new(),
             active_tab: 0,
             parked_tabs: BTreeMap::new(),
+            param_values: BTreeMap::new(),
             editor_height: None,
             fetch_size: default_fetch_size(),
             max_result_rows: default_max_result_rows(),
@@ -392,6 +459,60 @@ pub fn save(config: &Config) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remembered_params_round_trip_and_prune_oldest() {
+        let mut config = Config::default();
+        config.remember_params(
+            "file:/a.sql",
+            [
+                (
+                    "name:status".to_string(),
+                    params::Value::Text("shipped".into()),
+                ),
+                ("$2@00ff".to_string(), params::Value::Null),
+            ],
+        );
+        config.remember_params(
+            "untitled:Prod",
+            [("name:since".to_string(), params::Value::Sql("now()".into()))],
+        );
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(
+            json.contains(r#"{"mode":"text","text":"shipped"}"#),
+            "{json}"
+        );
+        assert!(json.contains(r#"{"mode":"null"}"#), "{json}");
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.param_values, config.param_values);
+        assert_eq!(
+            back.remembered_param("untitled:Prod", "name:since"),
+            Some(params::Value::Sql("now()".into()))
+        );
+        assert_eq!(back.remembered_param("file:/b.sql", "name:status"), None);
+
+        // Re-remembering refreshes a value's stamp, so it outlives older ones.
+        config.remember_params(
+            "file:/a.sql",
+            [(
+                "name:status".to_string(),
+                params::Value::Text("open".into()),
+            )],
+        );
+        let filler = (0..PARAM_VALUES_CAP - 1)
+            .map(|n| (format!("name:p{n}"), params::Value::Null))
+            .collect::<Vec<_>>();
+        config.remember_params("file:/big.sql", filler);
+        let total: usize = config.param_values.values().map(BTreeMap::len).sum();
+        assert_eq!(total, PARAM_VALUES_CAP);
+        assert_eq!(config.remembered_param("file:/a.sql", "$2@00ff"), None);
+        assert_eq!(config.remembered_param("untitled:Prod", "name:since"), None);
+        assert!(!config.param_values.contains_key("untitled:Prod"));
+        assert_eq!(
+            config.remembered_param("file:/a.sql", "name:status"),
+            Some(params::Value::Text("open".into()))
+        );
+    }
 
     #[test]
     fn recent_connections_accept_legacy_strings_and_named_objects() {

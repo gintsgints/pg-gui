@@ -9,6 +9,9 @@ window is on.
 - Otherwise the **statement under the cursor** runs, and it gets selected so
   you can see what went to the server.
 
+A statement with `$n` placeholders asks for their values first, unless its
+comments already supply them — see [Parameterized queries](parameters.md).
+
 Multi-statement selections are supported through the simple query protocol.
 Each statement gets its own line in the [message log](message-log.md); the
 last result set is the one shown in the table.

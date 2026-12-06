@@ -1740,4 +1740,65 @@ mod tests {
 
         client.shutdown();
     }
+
+    /// Parameterized statements (`docs/params/DESIGN.md` §11): an untyped
+    /// `$n` must not draw a diagnostic from the typecheck (which still checks
+    /// the rest of a parameterized statement), and formatting
+    /// must keep the `@param` / `Parameters:` comments and the `$n` intact.
+    #[test]
+    #[ignore = "requires the docker Postgres on localhost:5433"]
+    fn embedded_server_accepts_parameters() {
+        const CONN: &str = "postgres://pgui:pgui@localhost:5433/pgui_test";
+        const SQL: &str = "-- @param $1 status = 'shipped'\n\
+                           -- Parameters: $1 = 'shipped', $2 = '1105'\n\
+                           select * from app.orders where status = $1 and id = $2::int;\n\
+                           select $1;\n\
+                           select no_such_column from app.orders where id = $1;\n";
+
+        trace_to_stderr();
+
+        let (client, mut diagnostics, _schema) =
+            Client::start(CONN, "select 1;\n", CaseStyle::Upper, CaseStyle::Upper)
+                .expect("client starts");
+        client.document_changed(SQL.to_string());
+        // Diagnostics arrive on a debounce, possibly in several batches; keep
+        // the last one seen over a few seconds.
+        let mut last = None;
+        for _ in 0..60 {
+            match diagnostics.try_recv() {
+                Ok(batch) => last = Some(batch),
+                Err(err) if err.is_closed() => break,
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+        let diags = last.expect("a diagnostics run was published");
+        eprintln!("diagnostics: {diags:#?}");
+        // Only the deliberate typecheck error: proves the typecheck ran over
+        // parameterized statements and found nothing in the `$n` themselves.
+        assert_eq!(
+            diags.len(),
+            1,
+            "expected only the no_such_column error, got {diags:#?}"
+        );
+        assert!(
+            format!("{diags:?}").contains("no_such_column"),
+            "expected the no_such_column error, got {diags:#?}"
+        );
+
+        let formatted = futures::executor::block_on(client.format(SQL))
+            .expect("format request succeeds")
+            .unwrap_or_else(|| SQL.to_string());
+        eprintln!("formatted:\n{formatted}");
+        // The formatter spells a `::` cast as `CAST(… AS …)`; the `$n` survive.
+        for kept in [
+            "@param $1 status = 'shipped'",
+            "Parameters: $1 = 'shipped', $2 = '1105'",
+            "$1",
+            "$2",
+        ] {
+            assert!(formatted.contains(kept), "formatting lost {kept:?}");
+        }
+
+        client.shutdown();
+    }
 }

@@ -17,6 +17,7 @@ mod instance;
 mod logging;
 mod lsp;
 mod palette;
+mod params;
 mod plan;
 mod results;
 mod schema_diff;
@@ -37,6 +38,7 @@ actions!(
     pg_gui,
     [
         RunQuery,
+        RunWithParameters,
         RunScripts,
         CompareSchemas,
         ExplainPlan,
@@ -159,6 +161,7 @@ fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(secondary!("enter"), RunQuery, None),
         KeyBinding::new("ctrl-enter", RunQuery, None),
+        KeyBinding::new(secondary!("alt-enter"), RunWithParameters, None),
         KeyBinding::new(secondary!("shift-enter"), RunScripts, None),
         KeyBinding::new("ctrl-shift-enter", RunScripts, None),
         KeyBinding::new(secondary!("e"), ExplainPlan, None),

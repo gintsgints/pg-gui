@@ -16,9 +16,9 @@ use crate::{
     ExplainPlan, ExportCsv, ExportInserts, FormatScript, NewConnection, NewFile, NextDiagnostic,
     NextTab, OpenCommands, OpenConfig, OpenFile, OpenFolder, OpenGitHub, OpenPalette,
     OpenRecentFolder, OpenSnippets, PrevDiagnostic, PrevTab, Quit, RefreshDbTree, Rollback,
-    RunQuery, RunScripts, SaveFile, SetTheme, ShowHelp, StartDebug, ToggleAutocommit,
-    ToggleComment, ToggleDbPanel, ToggleFilesPanel, ToggleFormatOnSave, ToggleResultsPanel, ZoomIn,
-    ZoomOut, ZoomReset, config,
+    RunQuery, RunScripts, RunWithParameters, SaveFile, SetTheme, ShowHelp, StartDebug,
+    ToggleAutocommit, ToggleComment, ToggleDbPanel, ToggleFilesPanel, ToggleFormatOnSave,
+    ToggleResultsPanel, ZoomIn, ZoomOut, ZoomReset, config,
 };
 
 /// Menu label for a recent folder: the path with the home directory
@@ -96,6 +96,7 @@ fn connection_menu(recents: &[config::RecentConnection]) -> Menu {
             }),
             MenuItem::separator(),
             MenuItem::action("Run Query", RunQuery),
+            MenuItem::action("Run with Parameters…", RunWithParameters),
             MenuItem::action("Run Selected Scripts", RunScripts),
             MenuItem::separator(),
             MenuItem::action("Compare Schemas…", CompareSchemas),

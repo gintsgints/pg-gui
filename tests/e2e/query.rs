@@ -1,5 +1,5 @@
-//! Running SQL against the database: from the editor, cancelling a run, and
-//! script files from the files panel. Needs `PG_GUI_E2E_DATABASE`; skipped
+//! Running SQL against the database: from the editor, with `$n` parameters,
+//! cancelling a run, and script files from the files panel. Needs `PG_GUI_E2E_DATABASE`; skipped
 //! without it.
 
 use crate::harness::{self, App, Button, Key, Mod, Schema};
@@ -18,6 +18,99 @@ fn run_query_executes_against_database() {
     app.wait_for("the table created by the run", harness::DB_TIMEOUT, |_| {
         schema.table_exists("created_by_run")
     });
+
+    app.quit();
+}
+
+/// A statement copied from the server log runs with the values of the
+/// `Parameters:` line pasted above it, with no dialog: every value is visible
+/// in the buffer.
+#[test]
+fn run_query_takes_parameters_from_a_log_comment() {
+    let Some(mut schema) = Schema::create("query::run_query_takes_parameters_from_a_log_comment")
+    else {
+        return;
+    };
+    let script = format!(
+        "-- Parameters: $1 = 'it''s', $2 = '7'\n\
+         create table {}.from_log as select $1::text as t, $2::int as n;",
+        schema.name()
+    );
+    let mut app = App::launch_with_database(&schema, &script);
+    app.press(&[Mod::Cmd], Key::Return);
+    app.wait_for("the table created by the run", harness::DB_TIMEOUT, |_| {
+        schema.table_exists("from_log")
+    });
+    assert_eq!(
+        schema
+            .text_value("select t from {schema}.from_log")
+            .as_deref(),
+        Some("it's")
+    );
+    assert_eq!(
+        schema
+            .text_value("select n::text from {schema}.from_log")
+            .as_deref(),
+        Some("7")
+    );
+
+    app.quit();
+}
+
+/// Run with Parameters (cmd-option-enter) always asks; a log line pasted
+/// into the dialog fills it, Enter runs, and the values are remembered in
+/// config.json for the next time.
+#[test]
+fn run_with_parameters_fills_from_a_pasted_log_line() {
+    let Some(mut schema) =
+        Schema::create("query::run_with_parameters_fills_from_a_pasted_log_line")
+    else {
+        return;
+    };
+    let script = format!(
+        "create table {}.from_dialog as select $1::text as t, $2::text as u;",
+        schema.name()
+    );
+    let mut app = App::launch_with_database(&schema, &script);
+    app.press(&[Mod::Cmd, Mod::Alt], Key::Return);
+    let is_paste_box = |text: &str| text.starts_with("Paste a");
+    app.wait_for("the parameters dialog", harness::REACT_TIMEOUT, |app| {
+        app.find_text(is_paste_box).is_some()
+    });
+    app.click_text("the paste box", is_paste_box);
+    app.type_text("Parameters: $1 = 'pasted', $2 = NULL");
+    app.press(&[], Key::Return);
+
+    app.wait_for("the table created by the run", harness::DB_TIMEOUT, |_| {
+        schema.table_exists("from_dialog")
+    });
+    assert_eq!(
+        schema
+            .text_value("select t from {schema}.from_dialog")
+            .as_deref(),
+        Some("pasted")
+    );
+    assert_eq!(
+        schema.text_value("select u from {schema}.from_dialog"),
+        None
+    );
+
+    // Both undeclared, so remembered by statement fingerprint and number,
+    // under the untitled scope of the active connection.
+    let config = app.wait_for_config("the remembered parameter values", |config| {
+        config["param_values"].as_object().is_some_and(|scopes| {
+            scopes.iter().any(|(scope, values)| {
+                scope.starts_with("untitled:")
+                    && values.as_object().is_some_and(|values| values.len() == 2)
+            })
+        })
+    });
+    let values = config["param_values"].to_string();
+    assert!(
+        values.contains(r#"{"mode":"text","text":"pasted"}"#)
+            && values.contains(r#"{"mode":"null"}"#),
+        "{values}"
+    );
 
     app.quit();
 }

@@ -15,10 +15,11 @@ use gpui_component::{
     h_flex, v_flex,
 };
 
+use crate::app::params::Action;
 use crate::app::{BottomView, PgGuiApp, mask_credentials};
 use crate::{
     CancelQuery, Commit, ExplainAnalyze, ExplainPlan, Rollback, RunQuery, RunScripts,
-    ToggleAutocommit, db, plan, statement,
+    ToggleAutocommit, db, params, plan, statement,
 };
 
 impl PgGuiApp {
@@ -52,28 +53,31 @@ impl PgGuiApp {
         Some((sql, "statement"))
     }
 
+    /// Run the SQL under the cursor (cmd-enter), asking for its `$n`
+    /// parameters first when its comments do not supply them.
     pub(in crate::app) fn run_query(
         &mut self,
         _: &RunQuery,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.tabs.get(self.active_tab) else {
-            return;
-        };
-        if tab.running {
-            return;
-        }
+        self.start_parameterized(Action::Run, false, window, cx);
+    }
+
+    /// Run `sql` on tab `ix`; `bindings` holds the parameter values per
+    /// statement ([`db::Session::run_bound`]).
+    pub(in crate::app) fn execute_run(
+        &mut self,
+        ix: usize,
+        sql: String,
+        scope: &'static str,
+        bindings: Vec<Option<params::Binding>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // The input may be showing the masked value; the config always
         // holds the real connection string.
         let conn = self.config.connection_string.clone();
-
-        let Some((sql, scope)) = self.sql_under_cursor(window, cx) else {
-            self.set_status("Nothing to run", cx);
-            return;
-        };
-
-        let ix = self.active_tab;
         let tab_id = self.tabs[ix].id;
         let autocommit = self.tabs[ix].autocommit;
         let limits = self.row_limits();
@@ -130,7 +134,7 @@ impl PgGuiApp {
             // wait for the run itself to finish.
             let (tx, mut events) = futures::channel::mpsc::unbounded();
             let running = cx.background_spawn(async move {
-                let result = session.run(&sql, limits, autocommit, &tx);
+                let result = session.run_bound(&sql, &bindings, limits, autocommit, &tx);
                 (session, result)
             });
             while let Some(event) = events.next().await {
@@ -179,20 +183,30 @@ impl PgGuiApp {
     /// is one JSON document rather than a stream of result sets, so it takes
     /// no progress channel.
     fn start_explain(&mut self, analyze: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(self.active_tab) else {
-            return;
+        self.start_parameterized(Action::Explain { analyze }, false, window, cx);
+    }
+
+    /// Explain `sql` on tab `ix`, with `binding`'s values substituted for its
+    /// `$n` — Postgres cannot plan a statement whose parameters are unbound.
+    #[allow(clippy::too_many_arguments)] // One run's worth of context, passed straight through.
+    pub(in crate::app) fn execute_explain(
+        &mut self,
+        ix: usize,
+        sql: String,
+        scope: &'static str,
+        analyze: bool,
+        binding: Option<&params::Binding>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let explained = match binding.map(|b| b.apply(&sql)).transpose() {
+            Ok(substituted) => substituted.map_or_else(|| sql.clone(), |s| s.sql),
+            Err(err) => {
+                self.set_status(format!("Explain failed: {err}"), cx);
+                return;
+            }
         };
-        if tab.running {
-            return;
-        }
         let conn = self.config.connection_string.clone();
-
-        let Some((sql, scope)) = self.sql_under_cursor(window, cx) else {
-            self.set_status("Nothing to explain", cx);
-            return;
-        };
-
-        let ix = self.active_tab;
         let tab_id = self.tabs[ix].id;
         let autocommit = self.tabs[ix].autocommit;
         let epoch = self.db_epoch;
@@ -204,6 +218,9 @@ impl PgGuiApp {
         };
         self.start_progress(ix, format!("{verb} {scope}"), cx);
         self.log_run_header(ix, &format!("{verb} {scope}"));
+        if let Some(binding) = binding {
+            self.push_log(tab_id, format!("   params: {}", binding.notation()));
+        }
         self.set_status(format!("{verb} {scope}…"), cx);
 
         cx.spawn_in(window, async move |this, cx| {
@@ -237,7 +254,6 @@ impl PgGuiApp {
             })
             .ok();
 
-            let explained = sql.clone();
             let (session, result) = cx
                 .background_spawn(async move {
                     let result = session.explain(&explained, analyze, autocommit);

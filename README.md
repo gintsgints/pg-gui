@@ -14,6 +14,9 @@ A small desktop app for editing and executing PostgreSQL scripts, built with
   hover, diagnostics and formatting from the embedded Postgres Language Server
 - **[Executing scripts](docs/features/running-queries.md)** — `cmd-enter` runs
   the selection or the statement at the cursor into a virtualized result table
+- **[Parameterized queries](docs/features/parameters.md)** — `$n` values from
+  a dialog, `@param` comments or a pasted server-log `Parameters:` line,
+  remembered per file
 - **[Copying from the results grid](docs/features/results-copy.md)** — `cmd-c`
   on a cell, row or column
 - **[Message log](docs/features/message-log.md)** — per-statement timings and
@@ -183,6 +186,7 @@ or `F1` (Linux) in the app to see this list in a dialog. On Linux, `cmd` is
 | Key | Action |
 | --- | --- |
 | `cmd-enter` / `ctrl-enter` | Run the selection or the statement at the cursor |
+| `cmd-option-enter` | Run, always asking for the `$n` parameter values |
 | `cmd-shift-enter` / `ctrl-shift-enter` | Run the scripts selected in the files panel |
 | `cmd-i` / `ctrl-space` | AI: fix or change the SQL at the cursor |
 | `cmd-e` / `cmd-shift-e` | Explain the statement / explain it with ANALYZE (runs it) |

@@ -77,7 +77,7 @@ pub fn body_line_offset(text: &str) -> i32 {
 /// Whether `statement` creates a function or procedure, judged by its leading
 /// keywords (`CREATE [OR REPLACE] [...] FUNCTION|PROCEDURE`) — enough to tell
 /// it from the `CREATE TABLE`s and `SELECT`s it shares a buffer with.
-fn is_routine_definition(statement: &str) -> bool {
+pub(crate) fn is_routine_definition(statement: &str) -> bool {
     let mut words = strip_leading_comments(statement)
         .split_whitespace()
         .take(6)
@@ -88,7 +88,7 @@ fn is_routine_definition(statement: &str) -> bool {
 
 /// `statement` without the comments it opens with — a statement range starts
 /// at the previous semicolon, so a routine's own doc comment is part of it.
-fn strip_leading_comments(statement: &str) -> &str {
+pub(crate) fn strip_leading_comments(statement: &str) -> &str {
     let bytes = statement.as_bytes();
     let mut i = 0;
     loop {
@@ -187,7 +187,7 @@ pub(crate) fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
 
 /// Skip a `$tag$ … $tag$` dollar-quoted region. A `$` that doesn't open one
 /// (e.g. a `$1` placeholder) is stepped over.
-fn skip_dollar_quoted(text: &str, start: usize) -> usize {
+pub(crate) fn skip_dollar_quoted(text: &str, start: usize) -> usize {
     let Some(delimiter) = dollar_quote_tag(text, start) else {
         return start + 1;
     };
