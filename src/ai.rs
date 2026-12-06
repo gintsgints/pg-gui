@@ -7,6 +7,8 @@
 /// `ai_prompt` is appended to the system prompts when set.
 use std::time::Duration;
 
+use ureq::config::IpFamily;
+
 const API_URL: &str = "https://api.anthropic.com/v1/messages";
 
 /// Retries after the first attempt when the API is rate limiting or
@@ -292,18 +294,14 @@ enum Reply {
 /// Send one Messages request. Transport failures are errors; an HTTP error
 /// status is a [`Reply::Failed`] the caller may retry.
 fn send(api_key: &str, body: &serde_json::Value) -> Result<Reply, String> {
-    // ureq 3 turns a non-2xx status into `Error::StatusCode` without the body;
-    // the API puts its explanation there, so read the status off the response
-    // ourselves instead.
-    let mut response = ureq::post(API_URL)
-        .config()
-        .http_status_as_error(false)
-        .build()
-        .header("x-api-key", api_key)
-        .header("anthropic-version", "2023-06-01")
-        .header("content-type", "application/json")
-        .send_json(body)
-        .map_err(|e| format!("request failed: {e}"))?;
+    let mut response = match post(api_key, body, IpFamily::Any) {
+        Err(ureq::Error::Io(err)) if address_family_blocked(&err) => {
+            tracing::warn!("AI request failed ({err}); retrying over IPv4 only");
+            post(api_key, body, IpFamily::Ipv4Only)
+        }
+        other => other,
+    }
+    .map_err(|e| format!("request failed: {e}"))?;
 
     let status = response.status();
     let retry_after = response
@@ -331,6 +329,39 @@ fn send(api_key: &str, body: &serde_json::Value) -> Result<Reply, String> {
     parsed
         .map(Reply::Ok)
         .map_err(|e| format!("bad response: {e}"))
+}
+
+/// POST one Messages request, connecting over `family`.
+fn post(
+    api_key: &str,
+    body: &serde_json::Value,
+    family: IpFamily,
+) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    // ureq 3 turns a non-2xx status into `Error::StatusCode` without the body;
+    // the API puts its explanation there, so read the status off the response
+    // ourselves instead.
+    ureq::post(API_URL)
+        .config()
+        .http_status_as_error(false)
+        .ip_family(family)
+        .build()
+        .header("x-api-key", api_key)
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .send_json(body)
+}
+
+/// Whether a connect failed in a way that means this address family is not
+/// usable here, so the other might be. ureq moves on to the next resolved
+/// address only for "refused"/"unreachable"; on macOS a VPN or firewall that
+/// blocks IPv6 (the API resolves to an IPv6 address first) surfaces instead
+/// as `ENOTCONN` ("Socket is not connected") or `EACCES`, and ureq gives up
+/// where curl and browsers would fall back to IPv4.
+fn address_family_blocked(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::NotConnected | std::io::ErrorKind::PermissionDenied
+    )
 }
 
 /// Whether, and when, to retry a failed request.
