@@ -148,9 +148,11 @@ fn series(last: u32) -> String {
         .join("\n")
 }
 
-/// [`copy_exact`] every row the grid holds: the series up to `last`.
+/// [`copy_exact`] every row the grid holds: the series up to `last`, under
+/// the column name a whole-table copy heads it with.
 fn expect_rows_to(app: &mut App, last: u32) {
-    copy_exact(app, &format!("rows 1–{last}"), &series(last), |app| {
+    let expected = format!("i\n{}", series(last));
+    copy_exact(app, &format!("rows 1–{last}"), &expected, |app| {
         select_first_cell(app);
         app.send_keys(&[Mod::Cmd], 'a');
     });
@@ -195,7 +197,11 @@ fn grid_select_all_copies_every_row() {
         return;
     };
 
-    let expected = (1..=5).map(grid_line).collect::<Vec<_>>().join("\n");
+    // Copying the whole table heads it with the column names (issue #40).
+    let expected = std::iter::once("c1\tc2\tc3".to_owned())
+        .chain((1..=5).map(grid_line))
+        .collect::<Vec<_>>()
+        .join("\n");
     copy_exact(&mut app, "every row", &expected, |app| {
         select_first_cell(app);
         app.send_keys(&[Mod::Cmd], 'a');
@@ -304,13 +310,18 @@ fn grid_prefetches_while_scrolling() {
     // Paging down through the grid nears its last row, and each batch
     // lands in the same grid, so continuing down reaches the next one,
     // until the cursor is drained.
-    copy_exact(&mut app, "rows 1–300", &series(300), |app| {
-        select_first_cell(app);
-        for _ in 0..40 {
-            app.press(&[], Key::PageDown);
-        }
-        app.send_keys(&[Mod::Cmd], 'a');
-    });
+    copy_exact(
+        &mut app,
+        "rows 1–300",
+        &format!("i\n{}", series(300)),
+        |app| {
+            select_first_cell(app);
+            for _ in 0..40 {
+                app.press(&[], Key::PageDown);
+            }
+            app.send_keys(&[Mod::Cmd], 'a');
+        },
+    );
 
     app.quit();
 }

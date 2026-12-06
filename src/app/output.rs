@@ -227,7 +227,8 @@ impl PgGuiApp {
     /// Copy the results grid's selection to the clipboard (cmd-c, bound in
     /// the `DataTable` key context so it only fires while the grid has
     /// focus): a multi-row selection (shift/cmd-click, cmd-a) as one line
-    /// per row with cells joined by tabs, across every page it spans;
+    /// per row with cells joined by tabs, across every page it spans, headed
+    /// by the column names when it is every row;
     /// otherwise a cell as its own text, a row as its cells joined by tabs,
     /// a column as one value per line. A column copies the current page
     /// only, since that is what the grid holds row indices for.

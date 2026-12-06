@@ -344,21 +344,35 @@ impl ResultsDelegate {
 
     /// The selected rows as copy text, in result-set order: one line per
     /// row, cells joined by tabs (NULL as the empty string, as
-    /// `cell_text` has it). `None` when no rows are selected.
+    /// `cell_text` has it). When every row is selected — the whole table,
+    /// as cmd-a picks it — the column names head the text as a line of
+    /// their own (issue #40), so it pastes into a spreadsheet as a table.
+    /// `None` when no rows are selected.
     pub fn selected_rows_text(&self) -> Option<String> {
         if self.selected_rows.is_empty() {
             return None;
         }
-        Some(
-            self.selected_rows
+        let header = (self.selected_rows.len() == self.rows.len()).then(|| {
+            self.columns
                 .iter()
-                .filter_map(|&row| self.rows.get(row))
-                .map(|row| {
-                    row.iter()
-                        .map(|value| value.as_deref().unwrap_or_default())
-                        .collect::<Vec<_>>()
-                        .join("\t")
-                })
+                .map(|col| col.name.as_ref())
+                .collect::<Vec<&str>>()
+                .join("\t")
+        });
+        let rows = self
+            .selected_rows
+            .iter()
+            .filter_map(|&row| self.rows.get(row))
+            .map(|row| {
+                row.iter()
+                    .map(|value| value.as_deref().unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join("\t")
+            });
+        Some(
+            header
+                .into_iter()
+                .chain(rows)
                 .collect::<Vec<_>>()
                 .join("\n"),
         )
@@ -574,11 +588,19 @@ mod tests {
         delegate.click_row(7, RowClick::Plain);
         assert_eq!(selected(&delegate), [1, 2, 3]);
 
+        // A partial selection copies the rows alone.
+        assert_eq!(
+            delegate.selected_rows_text().as_deref(),
+            Some("1\t\n2\t\n3\t")
+        );
+
+        // The whole table copies with its column names on top.
+        delegate.columns = vec![Column::new("col-0", "a"), Column::new("col-1", "b")];
         delegate.select_all_rows();
         assert_eq!(delegate.selected_row_count(), 5);
         assert_eq!(
             delegate.selected_rows_text().as_deref(),
-            Some("0\t\n1\t\n2\t\n3\t\n4\t")
+            Some("a\tb\n0\t\n1\t\n2\t\n3\t\n4\t")
         );
         assert!(delegate.clear_row_selection());
         assert_eq!(delegate.selected_rows_text(), None);

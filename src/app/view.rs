@@ -60,7 +60,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("cmd-1", "Show or hide the database browser"),
     ("cmd-b / cmd-2", "Show or hide the files panel"),
     ("cmd-3", "Show or hide the results panel"),
-    ("cmd-c", "Copy the selected result cell, row(s) or column"),
+    (
+        "cmd-c",
+        "Copy the selected result cell, row(s) or column (all rows: with column names)",
+    ),
     (
         "shift/cmd-click",
         "Select a range of result rows / toggle one row",
@@ -123,7 +126,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("ctrl-1", "Show or hide the database browser"),
     ("ctrl-b / ctrl-2", "Show or hide the files panel"),
     ("ctrl-3", "Show or hide the results panel"),
-    ("ctrl-c", "Copy the selected result cell, row(s) or column"),
+    (
+        "ctrl-c",
+        "Copy the selected result cell, row(s) or column (all rows: with column names)",
+    ),
     (
         "shift/ctrl-click",
         "Select a range of result rows / toggle one row",
