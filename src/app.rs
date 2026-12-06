@@ -957,14 +957,16 @@ impl PgGuiApp {
     /// that is the caller's job.)
     fn select_script(&mut self, id: &SharedString) {
         self.selected_scripts.clear();
-        self.selected_scripts.insert(id.clone());
+        if self.is_selectable_script(id) {
+            self.selected_scripts.insert(id.clone());
+        }
         self.select_anchor = Some(id.clone());
     }
 
     /// A cmd/ctrl-click on a script row: add or drop just that one, and
     /// re-anchor there so a following shift-click extends from it.
     fn toggle_script(&mut self, id: &SharedString) {
-        if !self.selected_scripts.remove(id) {
+        if !self.selected_scripts.remove(id) && self.is_selectable_script(id) {
             self.selected_scripts.insert(id.clone());
         }
         self.select_anchor = Some(id.clone());
@@ -1391,7 +1393,7 @@ impl PgGuiApp {
         self.next_tab_id = id;
         if let Some(client) = &self.lsp {
             for tab in &self.tabs {
-                Self::attach_lsp_providers(client, &tab.editor, cx);
+                Self::set_sql_features(&tab.editor, tab.is_sql(), Some(client), cx);
             }
         }
         self.activate_tab(self.config.active_tab, window, cx);
@@ -1440,7 +1442,7 @@ impl PgGuiApp {
         }
 
         for tab in &self.tabs {
-            Self::attach_lsp_providers(&client, &tab.editor, cx);
+            Self::set_sql_features(&tab.editor, tab.is_sql(), Some(&client), cx);
         }
         // Resync whatever was typed while the server was starting.
         client.document_changed(self.editor().read(cx).value().to_string());
@@ -1471,7 +1473,11 @@ impl PgGuiApp {
             while let Some(diagnostics) = diagnostics.next().await {
                 let updated = this.update(cx, |this, cx| {
                     // Diagnostics are for the server's single document,
-                    // which mirrors the active tab.
+                    // which mirrors the active tab — unless that tab is
+                    // plain text, which is never linted as SQL.
+                    if !this.tabs[this.active_tab].is_sql() {
+                        return;
+                    }
                     this.editor().update(cx, |state, cx| {
                         if let Some(set) = state.diagnostics_mut() {
                             set.clear();
@@ -1488,33 +1494,16 @@ impl PgGuiApp {
         .detach();
     }
 
-    /// Plug the language server's completion and hover providers into one
-    /// tab's editor.
-    fn attach_lsp_providers(
-        client: &lsp::Client,
-        editor: &Entity<EditorState>,
-        cx: &mut Context<Self>,
-    ) {
-        let provider = Rc::new(lsp::Provider::new(client.clone()));
-        editor.update(cx, |state, _| {
-            state.lsp_mut().completion_provider = Some(provider.clone());
-            state.lsp_mut().hover_provider = Some(provider);
-        });
-    }
-
     /// Restart the language server so it reconnects with the current
     /// connection string (completions follow the database schema).
     fn restart_lsp(&mut self, cx: &mut Context<Self>) {
         if let Some(client) = self.lsp.take() {
             client.shutdown();
         }
+        // Fall back to snippets-only completions until the new server
+        // connects.
         for tab in &self.tabs {
-            tab.editor.update(cx, |state, _| {
-                // Fall back to snippets-only completions until the new
-                // server connects.
-                state.lsp_mut().completion_provider = Some(Rc::new(lsp::SnippetCompletions));
-                state.lsp_mut().hover_provider = None;
-            });
+            Self::set_sql_features(&tab.editor, tab.is_sql(), None, cx);
         }
         self.start_lsp(cx);
     }
@@ -1541,8 +1530,10 @@ impl PgGuiApp {
         };
         let text = state.read(cx).value().to_string();
         // The body's origin moves as lines are added above it.
-        let offset = statement::body_line_offset(&text);
-        state.update(cx, |state, cx| state.set_line_number_offset(offset, cx));
+        if self.tabs[ix].is_sql() {
+            let offset = statement::body_line_offset(&text);
+            state.update(cx, |state, cx| state.set_line_number_offset(offset, cx));
+        }
         // A change that grows the buffer by more than one character and
         // brings in braced tab-stop markers is a template landing (an
         // accepted completion suggestion, or a paste) — never plain

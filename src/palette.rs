@@ -1,6 +1,6 @@
 //! The cmd-p palette: one searchable list with three modes, picked by the
 //! first character of the query. A plain query searches the working
-//! folder's SQL files, `>` switches to the snippet library and `:` to the
+//! folder's files, `>` switches to the snippet library and `:` to the
 //! app's commands — so one dialog replaces three, and the mode is never
 //! more than one keystroke away from wherever the query started.
 
@@ -54,21 +54,21 @@ fn parse_query(query: &str) -> (Mode, &str) {
     }
 }
 
-/// A SQL file under the working folder.
+/// A file under the working folder.
 pub struct FileEntry {
     pub path: PathBuf,
     /// The path relative to the working folder: what is shown and searched.
     relative: SharedString,
 }
 
-/// Every `.sql` file the files panel's last scan found, in the panel's
-/// order, labelled relative to `root`.
-pub fn sql_files(nodes: &[file_tree::FileNode], root: Option<&Path>) -> Vec<Rc<FileEntry>> {
+/// Every file the files panel's last scan found, in the panel's order,
+/// labelled relative to `root`. Non-SQL ones open as plain text.
+pub fn files(nodes: &[file_tree::FileNode], root: Option<&Path>) -> Vec<Rc<FileEntry>> {
     fn walk(nodes: &[file_tree::FileNode], root: Option<&Path>, out: &mut Vec<Rc<FileEntry>>) {
         for node in nodes {
             if node.is_dir {
                 walk(&node.children, root, out);
-            } else if file_tree::is_sql(&node.path) {
+            } else {
                 let relative = root
                     .and_then(|root| node.path.strip_prefix(root).ok())
                     .unwrap_or(&node.path)

@@ -47,14 +47,16 @@ Right-clicking a row opens a context menu:
   runs the whole selection.
 - **New Script…** lands inside a folder row, and beside a file row.
 - **Rename…** asks for a new name in the same folder (not a new location),
-  forces `.sql` on a file, and never overwrites an existing entry. Tabs on the
+  keeps a `.sql` file a `.sql` file, and never overwrites an existing entry. Tabs on the
   renamed file — or on anything under a renamed folder — follow it.
 - **Delete…** confirms first, and is permanent: nothing goes to a trash can.
   A folder is deleted only when it is empty. A tab on a deleted file keeps its
   text but becomes untitled, so saving it again cannot silently re-create the
   file.
 
-Files that are not `.sql` are greyed out in the panel and have no menu.
+Files that are not `.sql` open as plain text: no syntax highlighting,
+completions, diagnostics or formatting. Their menu offers Open but not Run
+Script, and they cannot be picked for a batch run.
 
 Saving may reformat the script first — see
 [format-on-save](language-server.md#formatting), which is on by default.

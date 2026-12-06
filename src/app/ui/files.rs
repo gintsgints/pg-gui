@@ -101,28 +101,35 @@ impl PgGuiApp {
         let menu = if is_dir {
             menu
         } else {
-            let (open, run) = (view.clone(), view.clone());
-            let (open_path, run_path) = (path.clone(), path.clone());
-            let run_label = match batch {
-                Some(count) => format!("Run {count} Selected Scripts"),
-                None => "Run Script".to_string(),
-            };
-            menu.item(PopupMenuItem::new("Open").on_click(move |_, window, cx| {
+            let open = view.clone();
+            let open_path = path.clone();
+            let menu = menu.item(PopupMenuItem::new("Open").on_click(move |_, window, cx| {
                 let path = open_path.clone();
                 open.update(cx, |this, cx| this.open_path(&path, window, cx));
-            }))
-            .item(
-                PopupMenuItem::new(run_label).on_click(move |_, window, cx| {
-                    let path = run_path.clone();
-                    run.update(cx, |this, cx| {
-                        if batch.is_some() {
-                            this.run_scripts(&RunScripts, window, cx);
-                        } else {
-                            this.run_one_script(path, window, cx);
-                        }
-                    });
-                }),
-            )
+            }));
+            // A non-SQL file opens as plain text but is never run.
+            if file_tree::is_sql(&path) {
+                let run = view.clone();
+                let run_path = path.clone();
+                let run_label = match batch {
+                    Some(count) => format!("Run {count} Selected Scripts"),
+                    None => "Run Script".to_string(),
+                };
+                menu.item(
+                    PopupMenuItem::new(run_label).on_click(move |_, window, cx| {
+                        let path = run_path.clone();
+                        run.update(cx, |this, cx| {
+                            if batch.is_some() {
+                                this.run_scripts(&RunScripts, window, cx);
+                            } else {
+                                this.run_one_script(path, window, cx);
+                            }
+                        });
+                    }),
+                )
+            } else {
+                menu
+            }
             .separator()
         };
         let (rename, delete) = (view.clone(), view.clone());

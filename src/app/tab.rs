@@ -22,7 +22,8 @@ use gpui_component::{
 use super::data_model::Diagram;
 use super::{BottomView, PgGuiApp, file_mtime};
 use crate::{
-    CloseTab, NextTab, PrevTab, Quit, config, db, definitions, highlight, lsp, plan, statement,
+    CloseTab, NextTab, PrevTab, Quit, config, db, definitions, file_tree, highlight, lsp, plan,
+    statement,
 };
 
 /// How often the status bar's clock is repainted while a run is in flight.
@@ -97,6 +98,14 @@ pub(super) struct EditorTab {
     /// while the tab is active and restored when it is reactivated. Its
     /// messages go to the connection's log instead, which outlives the tab.
     pub(super) result: TabResult,
+}
+
+impl EditorTab {
+    /// Whether the buffer is SQL: an untitled script, or a `.sql` file.
+    /// Any other file is edited as plain text.
+    pub(super) fn is_sql(&self) -> bool {
+        self.path.as_deref().is_none_or(file_tree::is_sql)
+    }
 }
 
 /// Work in flight on a tab, as the status bar shows it. The elapsed time is
@@ -234,14 +243,21 @@ impl PgGuiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> EditorTab {
+        // Only SQL gets the SQL editor: highlighting, the language server,
+        // routine-relative numbering and breakpoints. An untitled tab is SQL.
+        let sql = tab.file.as_deref().is_none_or(file_tree::is_sql);
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
-                .language("sql")
+                .language(if sql { "sql" } else { "text" })
                 .line_number(true)
                 // A routine definition is numbered the way Postgres numbers it
                 // in error messages, i.e. relative to the body.
-                .line_number_offset(statement::body_line_offset(&tab.script))
-                .breakpoints_enabled(true)
+                .line_number_offset(if sql {
+                    statement::body_line_offset(&tab.script)
+                } else {
+                    0
+                })
+                .breakpoints_enabled(sql)
                 .tab_size(TabSize {
                     tab_size: 2,
                     ..Default::default()
@@ -249,9 +265,6 @@ impl PgGuiApp {
                 .placeholder("-- Write PostgreSQL here, then press cmd-enter to run")
                 .default_value(tab.script.clone())
         });
-        // Snippet suggestions work from the start; the language server's
-        // richer provider replaces this once (and whenever) it connects.
-        //
         // Go to Definition is the app's own catalog lookup, so it is wired
         // here rather than with the language server's providers: cmd-hover
         // resolves the symbol, and the `show_document` hook takes the jump
@@ -259,12 +272,6 @@ impl PgGuiApp {
         // buffer) so the object opens in its file or a definition tab.
         let weak = cx.weak_entity();
         editor.update(cx, |state, _| {
-            state.lsp_mut().completion_provider = Some(Rc::new(lsp::SnippetCompletions));
-            // The PL/pgSQL keywords and `$n` parameters the SQL grammar leaves
-            // uncoloured, painted over the tree-sitter result.
-            state.lsp_mut().semantic_tokens_provider = Some(Rc::new(highlight::Tokens));
-            state.lsp_mut().definition_provider =
-                Some(Rc::new(definitions::Provider::new(weak.clone())));
             state.lsp_mut().show_document = Some(Rc::new(move |params, window, cx| {
                 weak.update(cx, |this, cx| {
                     this.show_definition_document(params, window, cx)
@@ -272,6 +279,9 @@ impl PgGuiApp {
                 .unwrap_or(false)
             }));
         });
+        // Snippet suggestions work from the start; the language server's
+        // richer provider replaces them once (and whenever) it connects.
+        Self::set_sql_features(&editor, sql, None, cx);
         let subscription = cx.subscribe_in(&editor, window, Self::on_editor_event);
         let disk_time = tab.file.as_deref().and_then(file_mtime);
         // Only a tab backed by a file can be dirty: an untitled tab has no
@@ -507,7 +517,7 @@ impl PgGuiApp {
             cx,
         );
         if let Some(client) = &self.lsp {
-            Self::attach_lsp_providers(client, &tab.editor, cx);
+            Self::set_sql_features(&tab.editor, tab.is_sql(), Some(client), cx);
         }
         self.tabs.insert(ix, tab);
         self.config.tabs.insert(ix, tab_config);
@@ -945,7 +955,13 @@ impl PgGuiApp {
 
     /// Remember where a tab's script lives on disk and refresh the window
     /// title. Callers persist the config afterwards.
-    pub(super) fn set_tab_path(&mut self, ix: usize, path: PathBuf, window: &mut Window) {
+    pub(super) fn set_tab_path(
+        &mut self,
+        ix: usize,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // The tab may have been closed while a save dialog was open.
         if ix >= self.tabs.len() {
             return;
@@ -953,7 +969,61 @@ impl PgGuiApp {
         self.config.tabs[ix].file = Some(path.clone());
         self.tabs[ix].disk_time = file_mtime(&path);
         self.tabs[ix].path = Some(path);
+        // A new name can change what the buffer is (Save As a `.txt`, a
+        // non-SQL file opened into a fresh tab, a rename).
+        let editor = self.tabs[ix].editor.clone();
+        Self::set_sql_features(&editor, self.tabs[ix].is_sql(), self.lsp.as_ref(), cx);
         self.update_window_title(window);
+    }
+
+    /// Switch one editor between SQL and plain text. SQL gets syntax
+    /// highlighting, completions (the language server's when `lsp` is
+    /// connected, snippets otherwise), hover, the PL/pgSQL semantic tokens,
+    /// Go to Definition and routine-relative line numbers; plain text gets
+    /// none of them, so a README or a CSV is not painted and linted as SQL.
+    pub(super) fn set_sql_features(
+        editor: &Entity<EditorState>,
+        sql: bool,
+        lsp: Option<&lsp::Client>,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = cx.weak_entity();
+        editor.update(cx, |state, cx| {
+            let language = if sql { "sql" } else { "text" };
+            if state.language_name() != language {
+                state.set_highlighter(language, cx);
+            }
+            let offset = if sql {
+                statement::body_line_offset(&state.value())
+            } else {
+                0
+            };
+            state.set_line_number_offset(offset, cx);
+            let features = state.lsp_mut();
+            if sql {
+                if let Some(client) = lsp {
+                    let provider = Rc::new(lsp::Provider::new(client.clone()));
+                    features.completion_provider = Some(provider.clone());
+                    features.hover_provider = Some(provider);
+                } else {
+                    features.completion_provider = Some(Rc::new(lsp::SnippetCompletions));
+                    features.hover_provider = None;
+                }
+                // The PL/pgSQL keywords and `$n` parameters the SQL grammar
+                // leaves uncoloured, painted over the tree-sitter result.
+                features.semantic_tokens_provider = Some(Rc::new(highlight::Tokens));
+                features.definition_provider = Some(Rc::new(definitions::Provider::new(weak)));
+            } else {
+                features.completion_provider = None;
+                features.hover_provider = None;
+                features.semantic_tokens_provider = None;
+                features.definition_provider = None;
+                if let Some(set) = state.diagnostics_mut() {
+                    set.clear();
+                }
+            }
+            cx.notify();
+        });
     }
 
     /// Show the active tab's file path in the window title.

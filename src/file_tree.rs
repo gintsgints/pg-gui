@@ -94,8 +94,7 @@ pub fn signature(nodes: &[FileNode]) -> u64 {
 /// previous `expanded` state and are recorded in `dirs_out` — the tree's
 /// own `is_folder()` is children-based, so an empty directory would
 /// otherwise be indistinguishable from a file when picking icons.
-/// Non-SQL files are disabled, which greys them and drops their mouse
-/// handlers. A non-empty `filter` keeps only entries whose name matches it
+/// Every file is openable; non-SQL ones open as plain text. A non-empty `filter` keeps only entries whose name matches it
 /// (case-insensitive substring) plus the directories above them; a matching
 /// directory keeps its whole subtree, and every directory left standing is
 /// expanded so the matches show without clicking.
@@ -130,8 +129,7 @@ fn project(
     let id: SharedString = node.path.to_string_lossy().into_owned().into();
     let self_match = needle.is_empty() || node.name.to_lowercase().contains(needle);
     if !node.is_dir {
-        return self_match
-            .then(|| TreeItem::new(id, node.name.clone()).disabled(!is_sql(&node.path)));
+        return self_match.then(|| TreeItem::new(id, node.name.clone()));
     }
     // A directory whose own name matches keeps its whole subtree; otherwise
     // only matching entries below it survive, and it is dropped when none do.
@@ -201,7 +199,9 @@ pub fn scanned_ids(nodes: &[FileNode], out: &mut HashSet<SharedString>) {
     }
 }
 
-/// Whether the panel lets this file be opened: `.sql`, any casing.
+/// Whether this file is an SQL script — `.sql`, any casing — which the
+/// panel can run and the editor highlights; anything else opens as plain
+/// text.
 pub fn is_sql(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("sql"))
@@ -297,7 +297,7 @@ mod tests {
     }
 
     #[test]
-    fn tree_items_disable_non_sql_and_apply_expanded() {
+    fn tree_items_keep_every_file_enabled_and_apply_expanded() {
         let tree = TempTree::new(
             "items",
             &[
@@ -317,7 +317,7 @@ mod tests {
         assert!(dirs.contains(&scripts_id));
         assert!(items[1].is_expanded());
         assert!(!items[1].children[0].is_disabled(), "query.sql openable");
-        assert!(items[2].is_disabled(), "notes.txt greyed out");
+        assert!(!items[2].is_disabled(), "notes.txt openable as text");
     }
 
     #[test]

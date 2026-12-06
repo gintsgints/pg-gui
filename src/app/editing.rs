@@ -86,7 +86,7 @@ impl PgGuiApp {
         let root = self.config.working_dir.clone();
         let files = root
             .as_deref()
-            .map(|root| palette::sql_files(&self.file_nodes, Some(root)));
+            .map(|root| palette::files(&self.file_nodes, Some(root)));
         let app = cx.weak_entity();
         let list = cx.new(|cx| {
             let delegate =
@@ -548,6 +548,10 @@ impl PgGuiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.tabs[self.active_tab].is_sql() {
+            self.set_status("Format unavailable — not an SQL file", cx);
+            return;
+        }
         let Some(client) = self.lsp.clone() else {
             self.set_status("Format unavailable — SQL language server not connected", cx);
             return;

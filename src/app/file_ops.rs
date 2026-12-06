@@ -127,7 +127,7 @@ impl PgGuiApp {
         // pick the directory the panel opens in.
         let dialog = rfd::AsyncFileDialog::new()
             .set_directory(self.start_dir())
-            .set_title("Open SQL script")
+            .set_title("Open file")
             .add_filter("SQL scripts", &["sql"])
             .add_filter("All files", &["*"]);
 
@@ -185,7 +185,7 @@ impl PgGuiApp {
             self.add_tab(content, None, window, cx)
         };
         self.activate_tab(ix, window, cx);
-        self.set_tab_path(ix, path.to_path_buf(), window);
+        self.set_tab_path(ix, path.to_path_buf(), window, cx);
         self.save_config();
         self.set_status(format!("Opened {}", path.display()), cx);
     }
@@ -406,9 +406,10 @@ impl PgGuiApp {
 
     /// Apply a confirmed rename. The name is taken as a plain file name in
     /// the same folder — a path would move the entry, which the dialog does
-    /// not offer — and a file is forced to `.sql`, like
-    /// [`Self::new_script_in`], since those are the only ones the panel
-    /// opens and runs. An existing entry is never clobbered.
+    /// not offer — and a `.sql` file stays `.sql`, like
+    /// [`Self::new_script_in`], so a rename never turns a script into a
+    /// file the panel will not run; any other file is renamed as typed.
+    /// An existing entry is never clobbered.
     pub(in crate::app) fn rename_path(
         &mut self,
         from: &Path,
@@ -425,7 +426,7 @@ impl PgGuiApp {
             return;
         };
         let mut to = parent.join(name);
-        if from.is_file() && !file_tree::is_sql(&to) {
+        if from.is_file() && file_tree::is_sql(from) && !file_tree::is_sql(&to) {
             to.set_extension("sql");
         }
         if to == from {
@@ -446,7 +447,7 @@ impl PgGuiApp {
                 continue;
             };
             if let Ok(rest) = open.strip_prefix(from) {
-                self.set_tab_path(ix, to.join(rest), window);
+                self.set_tab_path(ix, to.join(rest), window, cx);
             }
         }
         // The panel re-scans on a timer; show the new name now.
@@ -557,6 +558,9 @@ impl PgGuiApp {
             self.tabs[ix].path = None;
             self.tabs[ix].disk_time = None;
             self.tabs[ix].diverged = false;
+            // Untitled is SQL, whatever the deleted file was.
+            let editor = self.tabs[ix].editor.clone();
+            Self::set_sql_features(&editor, true, self.lsp.as_ref(), cx);
             self.refresh_dirty(ix, cx);
         }
         self.update_window_title(window);
@@ -744,7 +748,12 @@ impl PgGuiApp {
     /// enabled. Split out from [`Self::save_active`] so the diverged-save
     /// prompt's "Overwrite" can reuse it without re-checking divergence.
     fn perform_save(&mut self, close_after: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(client) = self.lsp.clone().filter(|_| self.config.format_on_save) else {
+        // Plain-text files are never run through the SQL formatter.
+        let Some(client) = self
+            .lsp
+            .clone()
+            .filter(|_| self.config.format_on_save && self.tabs[self.active_tab].is_sql())
+        else {
             self.write_script(close_after, window, cx);
             return;
         };
@@ -832,7 +841,7 @@ impl PgGuiApp {
                 Ok(()) => {
                     this.remember_dir(&path);
                     this.set_status(format!("Saved {}", path.display()), cx);
-                    this.set_tab_path(ix, path, window);
+                    this.set_tab_path(ix, path, window, cx);
                     this.mark_saved(ix, content, cx);
                     this.save_config();
                     if close_after {
