@@ -424,6 +424,14 @@ const BUILTINS: &[(&str, &str)] = &[
         "-- Requires the pg_stat_statements extension.\nSELECT calls,\n       round(mean_exec_time::numeric, 2) AS mean_ms,\n       round(total_exec_time::numeric, 2) AS total_ms,\n       left(query, 200) AS query\nFROM pg_stat_statements\nORDER BY mean_exec_time DESC\nLIMIT 20;",
     ),
     (
+        "Index: invalid indexes",
+        "-- A failed CREATE INDEX CONCURRENTLY or REINDEX CONCURRENTLY leaves an index that\n-- is still maintained on writes but never used by queries: DROP INDEX CONCURRENTLY it\n-- and build it again, or REINDEX INDEX CONCURRENTLY it.\nSELECT i.indexrelid::regclass AS \"index\", i.indrelid::regclass AS \"table\",\n       i.indisvalid AS valid, i.indisready AS ready, i.indislive AS live,\n       pg_size_pretty(pg_relation_size(i.indexrelid)) AS size,\n       pg_get_indexdef(i.indexrelid) AS definition\nFROM pg_index i\nJOIN pg_class c ON c.oid = i.indexrelid\nJOIN pg_namespace n ON n.oid = c.relnamespace\nWHERE n.nspname NOT IN ('pg_catalog', 'information_schema')\n  AND NOT (i.indisvalid AND i.indisready AND i.indislive)\nORDER BY i.indrelid::regclass::text, i.indexrelid::regclass::text;",
+    ),
+    (
+        "Index: build progress",
+        "-- CREATE INDEX / REINDEX in progress (PostgreSQL 12+).\nSELECT p.pid, p.datname AS database, p.relid::regclass AS \"table\",\n       nullif(p.index_relid, 0)::regclass AS \"index\", p.command, p.phase,\n       now() - a.query_start AS runtime,\n       p.lockers_done || ' / ' || p.lockers_total AS lockers,\n       round(100.0 * p.blocks_done / nullif(p.blocks_total, 0), 1) AS blocks_pct,\n       round(100.0 * p.tuples_done / nullif(p.tuples_total, 0), 1) AS tuples_pct,\n       p.partitions_done || ' / ' || p.partitions_total AS partitions\nFROM pg_stat_progress_create_index p\nJOIN pg_stat_activity a ON a.pid = p.pid\nORDER BY a.query_start;",
+    ),
+    (
         "Vacuum: dead tuples by table",
         "SELECT relname AS \"table\", n_dead_tup, n_live_tup,\n       last_vacuum, last_autovacuum\nFROM pg_stat_user_tables\nORDER BY n_dead_tup DESC\nLIMIT 20;",
     ),
