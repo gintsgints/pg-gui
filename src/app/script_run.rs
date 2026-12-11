@@ -18,7 +18,7 @@ use futures::StreamExt as _;
 use gpui::{AppContext as _, Context, SharedString, Window};
 
 use crate::app::tab::{EditorTab, TabResult};
-use crate::app::{BottomView, PgGuiApp};
+use crate::app::{BottomView, PgGuiApp, output};
 use crate::db;
 
 /// Where one script of a run stands.
@@ -253,7 +253,9 @@ pub(super) fn apply_event(tab: &mut EditorTab, event: db::RunEvent) -> bool {
             run.push_result(set, result);
             return shown;
         }
-        db::RunEvent::Log(line) | db::RunEvent::Notice(line) => run.push_log(line.into()),
+        db::RunEvent::Log(line) | db::RunEvent::Notice(line) => {
+            run.push_log(output::log_line(&line));
+        }
         db::RunEvent::Statement { .. } => {}
     }
     false

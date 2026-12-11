@@ -25,6 +25,20 @@ fn push_capped(log: &mut VecDeque<LogLine>, line: LogLine) {
     log.push_back(line);
 }
 
+/// `text` as a log line written now: prefixed with the local wall-clock
+/// time (issue #45). Every way into a log goes through this — `push_log`,
+/// and a run tab's events, which `script_run::apply_event` files directly.
+pub(in crate::app) fn log_line(text: &str) -> SharedString {
+    stamped(chrono::Local::now(), text)
+}
+
+/// Prefix `text` with the wall-clock time `at`, as the log shows it: a
+/// line's time is when it reached the log, which for a statement's line is
+/// when the statement finished.
+fn stamped(at: chrono::DateTime<chrono::Local>, text: &str) -> SharedString {
+    format!("{} {text}", at.format("%H:%M:%S")).into()
+}
+
 impl PgGuiApp {
     /// Append a line to the connection's log on behalf of tab `tab_id`.
     /// A line for a tab parked with another connection goes to that
@@ -35,10 +49,11 @@ impl PgGuiApp {
     /// view is there and the line is the active tab's, so a long script's log
     /// stays live without yanking a user who scrolled up back down.
     pub(in crate::app) fn push_log(&mut self, tab_id: u64, text: impl Into<SharedString>) {
+        let text = log_line(&text.into());
         // A run tab files its lines by script rather than in the log.
         let follow_run = self.log_shows(tab_id) && self.log_at_bottom();
         if let Some(run) = self.tab_by_id_mut(tab_id).and_then(|tab| tab.run.as_mut()) {
-            run.push_log(text.into());
+            run.push_log(text);
             if follow_run {
                 self.log_scroll.scroll_to_bottom();
             }
@@ -50,24 +65,12 @@ impl PgGuiApp {
                 .values_mut()
                 .find(|workspace| workspace.tabs.iter().any(|tab| tab.id == tab_id))
             {
-                push_capped(
-                    &mut workspace.log,
-                    LogLine {
-                        tab: tab_id,
-                        text: text.into(),
-                    },
-                );
+                push_capped(&mut workspace.log, LogLine { tab: tab_id, text });
             }
             return;
         }
         let follow = self.log_shows(tab_id) && self.log_at_bottom();
-        push_capped(
-            &mut self.conn_log,
-            LogLine {
-                tab: tab_id,
-                text: text.into(),
-            },
-        );
+        push_capped(&mut self.conn_log, LogLine { tab: tab_id, text });
         if follow {
             self.log_scroll.scroll_to_bottom();
         }
@@ -336,7 +339,9 @@ impl PgGuiApp {
 mod tests {
     use std::collections::VecDeque;
 
-    use super::{LOG_CAP, push_capped};
+    use chrono::TimeZone as _;
+
+    use super::{LOG_CAP, push_capped, stamped};
     use crate::app::LogLine;
 
     fn line(tab: u64, text: &str) -> LogLine {
@@ -344,6 +349,18 @@ mod tests {
             tab,
             text: text.to_string().into(),
         }
+    }
+
+    #[test]
+    fn log_line_starts_with_its_time() {
+        let at = chrono::Local
+            .with_ymd_and_hms(2026, 12, 12, 9, 5, 7)
+            .single()
+            .expect("an unambiguous local time");
+        assert_eq!(
+            stamped(at, "── untitled · statement").as_ref(),
+            "09:05:07 ── untitled · statement"
+        );
     }
 
     #[test]
