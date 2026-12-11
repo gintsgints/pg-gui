@@ -2,7 +2,11 @@
 
 `cmd-3` shows the panel under the editor; the **Log** switch selects the
 message log beside the results table and the [query plan](query-plan.md). The
-log is per tab, like the results are.
+log is per tab, like the results are: two tabs running at once each show only
+their own lines, and **Clear** clears the active tab's.
+
+Closing a tab that is still running asks first — closing stops the run (or
+rolls back its transaction) and discards that tab's log.
 
 It carries one line per statement with its timing, so a multi-statement run
 is accountable statement by statement even though only the last result set is

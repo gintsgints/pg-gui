@@ -778,13 +778,13 @@ impl PgGuiApp {
         cx: &mut Context<Self>,
     ) {
         if epoch == self.db_epoch && self.tab_index_by_id(tab_id).is_none() {
-            // Its tab was closed with the run left to finish; the lines are
-            // in the connection's log, and the session goes with the tab.
+            // Its tab was closed and the run finished before the cancel
+            // reached it; the session and the log go with the tab.
             if run.schema_changed {
                 self.invalidate_lsp_schema();
             }
             self.set_status(
-                format!("{scope} finished in {elapsed:.0?} after its tab was closed — see the log"),
+                format!("{scope} finished in {elapsed:.0?} after its tab was closed"),
                 cx,
             );
             return;
@@ -850,9 +850,8 @@ impl PgGuiApp {
         // closes the log off. Their result sets stay on the selector.
         self.push_log(tab_id, err.to_string());
         let Some(ix) = self.tab_index_by_id(tab_id) else {
-            // Its tab was closed mid-run — stopped, or left to finish. The
-            // line above is where the failure is kept; a dialog over a tab
-            // that is no longer there would only puzzle.
+            // Its tab was closed mid-run, which cancels it; a dialog over a
+            // tab that is no longer there would only puzzle.
             let summary = err.lines().next().unwrap_or_default();
             self.set_status(format!("Error after its tab was closed: {summary}"), cx);
             return;

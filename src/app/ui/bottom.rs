@@ -14,7 +14,7 @@ use gpui_component::{
     v_flex,
 };
 
-use crate::app::{BottomView, LogScope, PgGuiApp};
+use crate::app::{BottomView, PgGuiApp};
 use crate::plan;
 
 impl PgGuiApp {
@@ -225,17 +225,6 @@ impl PgGuiApp {
                 SharedString::from(shown.join("\n")),
             ))
         };
-        let (scope_label, scope_tooltip) = if self.log_scope == LogScope::AllTabs {
-            (
-                "All tabs",
-                "Showing every tab's messages — click for this tab's only",
-            )
-        } else {
-            (
-                "This tab",
-                "Showing this tab's messages — click for every tab's",
-            )
-        };
         v_flex()
             .size_full()
             .p_2()
@@ -268,18 +257,6 @@ impl PgGuiApp {
                             .disabled(empty)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.clear_shown_log();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("log-scope")
-                            .outline()
-                            .small()
-                            .label(scope_label)
-                            .tooltip(scope_tooltip)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.log_scope = this.log_scope.toggled();
-                                this.log_scroll.scroll_to_bottom();
                                 cx.notify();
                             })),
                     )

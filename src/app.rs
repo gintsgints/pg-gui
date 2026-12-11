@@ -46,7 +46,6 @@ mod ui;
 mod view;
 
 use connection::ConnectionItem;
-use output::LogScope;
 use tab::{EditorTab, LogLine, ParkedResults};
 
 fn default_conn() -> String {
@@ -383,15 +382,13 @@ pub struct PgGuiApp {
     results: Entity<TableState<ResultsDelegate>>,
     /// Which view the bottom panel shows (Data table vs. message log).
     bottom_view: BottomView,
-    /// The active connection's message log: every tab's run headers,
-    /// per-statement lines and notices, shown in the Log view. It belongs to
-    /// the connection rather than to a tab, so closing a tab mid-run loses
-    /// nothing; switching connection parks it in `parked_results`. Capped at
+    /// The active connection's message log: every open tab's run headers,
+    /// per-statement lines and notices, each tagged with its tab; the Log
+    /// view shows the active tab's. It sits on the connection rather than on
+    /// the tabs so switching connection can park it in `parked_results`
+    /// whole. A closed tab's lines are dropped with it. Capped at
     /// [`output::LOG_CAP`] lines.
     conn_log: VecDeque<LogLine>,
-    /// Which tabs' lines the Log view shows. Runtime-only, like the log
-    /// itself.
-    log_scope: LogScope,
     /// Scroll state of the Log view, so a running script's new lines can
     /// follow the bottom (see [`PgGuiApp::log_at_bottom`]).
     log_scroll: ScrollHandle,
@@ -674,7 +671,6 @@ impl PgGuiApp {
             results,
             bottom_view: BottomView::Data,
             conn_log: VecDeque::new(),
-            log_scope: LogScope::AllTabs,
             log_scroll: ScrollHandle::new(),
             log_focus: cx.focus_handle(),
             log_selection,

@@ -9,10 +9,14 @@
 //! against the seeded dead connection fails, and the failure is what lands
 //! in the log.
 //!
-//! The log belongs to the connection, not to a tab: `log_survives_*` and
-//! `log_follows_connection_switch` check that closing a tab mid-run, editing
-//! the connection, and switching away and back keep it (issue #37). Only the
-//! close scenario needs the database, for a run long enough to close under.
+//! The log view shows the active tab's lines only (`log_is_per_tab`, issue
+//! #42), while the log itself belongs to the connection:
+//! `log_survives_connection_edit` and `log_follows_connection_switch` check
+//! that editing the connection keeps it and switching away and back parks
+//! and restores it. `closing_running_tab_stops_run` checks that closing a
+//! tab mid-run cancels the run and takes its lines along; it alone needs the
+//! database, for a run long enough to close under and a table to tell
+//! whether it went on.
 //!
 //! The cursor scenarios seed a small `fetch_size` so a short
 //! `generate_series` takes several batches. One scrolls the grid with
@@ -389,18 +393,69 @@ const RUN_HEADER: &str = "── untitled · statement";
 const EXPLAIN_HEADER: &str = "── untitled · Explaining statement";
 
 #[test]
-fn log_survives_closing_running_tab() {
-    let Some(url) = harness::require_database("results::log_survives_closing_running_tab") else {
+fn log_is_per_tab() {
+    // Two untitled tabs share the label, so each runs something with its own
+    // header: a statement in the first, an EXPLAIN in the second. The seeded
+    // connection is dead, so both fail at once and leave the header and the
+    // error behind (issue #42).
+    let mut app = App::launch_for_results_with(None, "select 1;", |seed| {
+        seed["tabs"] = serde_json::json!([
+            { "script": "select 1;", "file": null },
+            { "script": "select 2;", "file": null },
+        ]);
+        seed["active_tab"] = 0.into();
+    });
+    app.press(&[Mod::Cmd], Key::Return);
+    copy_until(
+        &mut app,
+        "the first tab's run",
+        harness::REACT_TIMEOUT,
+        sweep_log,
+        |copied| copied.contains(RUN_HEADER) && copied.contains("Connection refused"),
+    );
+
+    // The second tab shows its own run only.
+    app.click_menu("File", "Next Tab");
+    app.wait_for_config("the second tab active", |c| c["active_tab"] == 1);
+    app.send_keys(&[Mod::Cmd], 'e');
+    copy_until(
+        &mut app,
+        "the second tab's run, without the first's",
+        harness::REACT_TIMEOUT,
+        sweep_log,
+        |copied| copied.contains(EXPLAIN_HEADER) && !copied.contains(RUN_HEADER),
+    );
+
+    // And the first still shows its own, without the second's.
+    app.click_menu("File", "Previous Tab");
+    app.wait_for_config("the first tab active again", |c| c["active_tab"] == 0);
+    copy_until(
+        &mut app,
+        "the first tab's run, without the second's",
+        harness::REACT_TIMEOUT,
+        sweep_log,
+        |copied| copied.contains(RUN_HEADER) && !copied.contains(EXPLAIN_HEADER),
+    );
+
+    app.quit();
+}
+
+#[test]
+fn closing_running_tab_stops_run() {
+    let Some(mut schema) = harness::Schema::create("results::closing_running_tab_stops_run") else {
         return;
     };
     // A saved file tab, so closing it raises only the still-running prompt,
-    // not the unsaved-changes one. The notice comes after the sleep, i.e.
-    // after the tab is gone: it can only show if the log outlived the tab.
-    let script = "select pg_sleep(3);\n\
-                  do $$ begin raise notice 'e2e after close'; end $$;\n";
+    // not the unsaved-changes one. The table comes after the sleep, i.e.
+    // after the tab is gone: it can only appear if the run went on.
+    let script = format!(
+        "select pg_sleep(3);\ncreate table {}.after_close (id int);\n",
+        schema.name()
+    );
+    let url = schema.url().to_string();
     let mut app = App::launch_for_results_prepared(Some(&url), "select 'stays';", |dir, seed| {
         let file = dir.join("running.sql");
-        std::fs::write(&file, script).expect("write seeded script");
+        std::fs::write(&file, &script).expect("write seeded script");
         let file = file.canonicalize().expect("canonicalize seeded script");
         let file = file.to_str().expect("utf-8 temp path");
         seed["tabs"] = serde_json::json!([
@@ -411,27 +466,35 @@ fn log_survives_closing_running_tab() {
     });
 
     // Run both statements, close the tab while the first still sleeps, and
-    // take the prompt's Enter: close the tab, let the run finish.
+    // take the prompt's Stop & Close.
     app.send_keys(&[Mod::Cmd], 'a');
     app.press(&[Mod::Cmd], Key::Return);
     std::thread::sleep(Duration::from_millis(700));
     app.send_keys(&[Mod::Cmd], 'w');
     std::thread::sleep(DIALOG_SETTLE);
-    app.press(&[], Key::Return);
+    app.click_text("the Stop & Close button", |text| {
+        text.contains("Stop & Close")
+    });
     app.wait_for_config("the running tab closed", |c| {
         c["tabs"].as_array().is_some_and(|tabs| tabs.len() == 1)
     });
 
-    // The remaining tab shows the connection's log, the closed tab's block
-    // and its late notice included.
+    // The remaining tab's log holds its own run and nothing of the closed
+    // tab's.
+    app.press(&[Mod::Cmd], Key::Return);
     copy_until(
         &mut app,
-        "the closed tab's late notice",
+        "the remaining tab's run alone",
         harness::DB_TIMEOUT,
         sweep_log,
-        |copied| {
-            copied.contains("── running.sql · selection") && copied.contains("e2e after close")
-        },
+        |copied| copied.contains(RUN_HEADER) && !copied.contains("running.sql"),
+    );
+
+    // Past the sleep, the cancelled run never reached its second statement.
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(
+        !schema.table_exists("after_close"),
+        "the closed tab's run went on after Stop & Close"
     );
 
     app.quit();

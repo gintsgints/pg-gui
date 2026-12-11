@@ -844,6 +844,9 @@ impl PgGuiApp {
         // like its tabs do, after the older ones coming back.
         let mut log = results.log;
         retag_log(&mut log, &ids);
+        // Lines whose tab did not come back (the scripts and their output
+        // fell out of step) belong to no open tab, so no view could show them.
+        log.retain(|line| self.tabs.iter().any(|tab| tab.id == line.tab));
         log.extend(std::mem::take(&mut self.conn_log));
         self.conn_log = log;
     }

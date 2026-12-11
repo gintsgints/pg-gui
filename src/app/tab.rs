@@ -20,7 +20,7 @@ use gpui_component::{
 };
 
 use super::data_model::Diagram;
-use super::{BottomView, PgGuiApp, file_mtime};
+use super::{PgGuiApp, file_mtime};
 use crate::{
     CloseTab, NextTab, PrevTab, Quit, config, db, definitions, file_tree, highlight, lsp, plan,
     statement,
@@ -90,13 +90,9 @@ pub(super) struct EditorTab {
     pub(super) progress: Option<RunProgress>,
     /// Cancels the in-flight query; set while `running`, taken by Cancel.
     pub(super) cancel: Option<postgres::CancelToken>,
-    /// The user chose to close this tab and let its in-flight run finish.
-    /// Every other close of a running tab cancels the run first (see
-    /// [`PgGuiApp::close_tab_at`]); reset whenever a new run starts.
-    pub(super) keep_running_on_close: bool,
     /// This tab's last query output, mirrored into the shared results table
     /// while the tab is active and restored when it is reactivated. Its
-    /// messages go to the connection's log instead, which outlives the tab.
+    /// messages go to the connection's log instead, tagged with its id.
     pub(super) result: TabResult,
 }
 
@@ -196,8 +192,7 @@ pub(super) struct ParkedResults {
 }
 
 /// One line of a connection's message log, tagged with the tab whose work
-/// wrote it. The tab may be gone by now: the log outlives it, so a run whose
-/// tab was closed keeps reporting.
+/// wrote it; the Log view shows the active tab's.
 #[derive(Clone)]
 pub(super) struct LogLine {
     pub(super) tab: u64,
@@ -311,7 +306,6 @@ impl PgGuiApp {
             running: false,
             progress: None,
             cancel: None,
-            keep_running_on_close: false,
             result: TabResult::default(),
         }
     }
@@ -372,7 +366,6 @@ impl PgGuiApp {
         cx: &mut Context<Self>,
     ) {
         self.tabs[ix].running = true;
-        self.tabs[ix].keep_running_on_close = false;
         self.tabs[ix].progress = Some(RunProgress::new(scope));
         self.start_progress_tick(cx);
     }
@@ -553,22 +546,20 @@ impl PgGuiApp {
 
     /// Close a tab; the last one is replaced with a fresh empty script.
     ///
-    /// A run still in flight on it is cancelled unless the user chose to let
-    /// it finish ([`EditorTab::keep_running_on_close`]): either way its lines
-    /// keep landing in the connection's log, but a run nobody asked to keep
-    /// should not go on executing on the server behind a tab that is gone.
+    /// A run still in flight on it is cancelled — its output could only ever
+    /// show in this tab's log, which goes with it — and the tab's log lines
+    /// are dropped.
     pub(super) fn close_tab_at(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix >= self.tabs.len() {
             return;
         }
         let tab = self.tabs.remove(ix);
         if tab.running
-            && !tab.keep_running_on_close
             && let Some(token) = tab.cancel
         {
-            self.push_log(tab.id, "cancelling: the tab was closed");
             Self::cancel_in_background(token, window, cx);
         }
+        self.drop_tab_log(tab.id);
         self.config.tabs.remove(ix);
         if self.tabs.is_empty() {
             self.add_tab(String::new(), None, window, cx);
@@ -645,11 +636,10 @@ impl PgGuiApp {
                     .is_some_and(|cfg| !cfg.script.trim().is_empty()))
     }
 
-    /// Ask before closing a tab with work in flight: stop it, or close the tab
-    /// and let the run finish into the connection's log. Letting it finish is
-    /// only offered under autocommit — otherwise the run ends inside a
-    /// transaction with no tab left to commit it, and dropping the session
-    /// rolls it back, which is what stopping does anyway.
+    /// Ask before closing a tab with work in flight: closing stops the run,
+    /// and its messages go with the tab's log. Under autocommit the
+    /// statements that already ran stay committed; inside a transaction
+    /// dropping the session rolls it back.
     fn prompt_running_before_close(
         &mut self,
         ix: usize,
@@ -668,9 +658,8 @@ impl PgGuiApp {
         let autocommit = tab.autocommit;
         let message = if autocommit {
             format!(
-                "“{name}” is still running {scope}. Stop it, or close the tab and let it \
-                 finish — its messages stay in the connection's log either way. Statements \
-                 that already ran stay committed."
+                "“{name}” is still running {scope}. Closing the tab stops the run and \
+                 discards its messages. Statements that already ran stay committed."
             )
         } else {
             format!(
@@ -680,60 +669,34 @@ impl PgGuiApp {
         };
         let app = cx.weak_entity();
         window.open_dialog(cx, move |dialog, _, _| {
-            let (keep, stop) = (app.clone(), app.clone());
-            // Enter takes the choice that loses nothing, where there is one.
+            let stop = app.clone();
             // The dialog is closed by hand rather than by returning `true`:
             // closing the tab can open the unsaved-changes prompt, which the
             // dialog's own close would then shut.
-            let dialog = if autocommit {
-                let keep = app.clone();
-                dialog.on_ok(move |_, window, cx| {
-                    window.close_dialog(cx);
-                    keep.update(cx, |this, cx| this.close_keeping_run(ix, window, cx))
-                        .ok();
-                    false
-                })
-            } else {
-                dialog
-            };
-            let mut buttons = h_flex().gap_2().justify_end().child(
-                Button::new("cancel")
-                    .label("Cancel")
-                    .on_click(|_, window, cx| {
-                        window.close_dialog(cx);
-                    }),
-            );
-            if autocommit {
-                buttons = buttons.child(
-                    Button::new("keep")
-                        .outline()
-                        .label("Close, Keep Running")
+            let buttons = h_flex()
+                .gap_2()
+                .justify_end()
+                .child(
+                    Button::new("cancel")
+                        .label("Cancel")
+                        .on_click(|_, window, cx| {
+                            window.close_dialog(cx);
+                        }),
+                )
+                .child(
+                    Button::new("stop")
+                        .danger()
+                        .label(if autocommit {
+                            "Stop & Close"
+                        } else {
+                            "Roll Back & Close"
+                        })
                         .on_click(move |_, window, cx| {
                             window.close_dialog(cx);
-                            keep.update(cx, |this, cx| this.close_keeping_run(ix, window, cx))
+                            stop.update(cx, |this, cx| this.after_txn_close(ix, window, cx))
                                 .ok();
                         }),
                 );
-            }
-            buttons = buttons.child(
-                Button::new("stop")
-                    .danger()
-                    .label(if autocommit {
-                        "Stop & Close"
-                    } else {
-                        "Roll Back & Close"
-                    })
-                    .on_click(move |_, window, cx| {
-                        window.close_dialog(cx);
-                        stop.update(cx, |this, cx| {
-                            if let Some(tab) = this.tabs.get_mut(ix) {
-                                tab.keep_running_on_close = false;
-                            }
-                            this.after_txn_close(ix, window, cx);
-                        })
-                        .ok();
-                    }),
-            );
             dialog.title("Still running").w(px(460.)).child(
                 v_flex()
                     .gap_4()
@@ -742,21 +705,6 @@ impl PgGuiApp {
                     .child(buttons),
             )
         });
-    }
-
-    /// Close a running tab and let its run finish into the connection's log,
-    /// which the bottom panel then shows: the run has no table left to report
-    /// to, and the tab that takes over would otherwise show its own.
-    fn close_keeping_run(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.get_mut(ix) {
-            tab.keep_running_on_close = true;
-        }
-        self.bottom_view = BottomView::Log;
-        if !self.config.results_panel_visible {
-            self.config.results_panel_visible = true;
-            self.schedule_save(cx);
-        }
-        self.after_txn_close(ix, window, cx);
     }
 
     /// Warn before closing a tab whose session has an open transaction —
