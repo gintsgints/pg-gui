@@ -190,6 +190,48 @@ pub(super) struct Workspace {
     pub(super) active_tab: usize,
     /// The connection's message log (see `PgGuiApp::conn_log`).
     pub(super) log: VecDeque<LogLine>,
+    /// How the last work to finish on one of these tabs ended, since they
+    /// were parked; the status bar shows it until the connection is
+    /// selected again.
+    pub(super) outcome: Option<Outcome>,
+}
+
+/// How work on a parked tab ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Outcome {
+    Done,
+    Failed,
+}
+
+/// What is going on in a parked workspace, as the status bar and the
+/// connection picker show it — the most pressing thing only.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Activity {
+    /// This many tabs have work in flight.
+    Running(usize),
+    /// None is running, but this many hold a transaction open.
+    Txn(usize),
+    /// Idle; the last work to finish ended like this.
+    Finished(Outcome),
+}
+
+impl Workspace {
+    /// What the status bar should say about this workspace, if anything.
+    pub(super) fn activity(&self) -> Option<Activity> {
+        let running = self.tabs.iter().filter(|tab| tab.running).count();
+        if running > 0 {
+            return Some(Activity::Running(running));
+        }
+        let txn = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.session.as_ref().is_some_and(db::Session::in_txn))
+            .count();
+        if txn > 0 {
+            return Some(Activity::Txn(txn));
+        }
+        self.outcome.map(Activity::Finished)
+    }
 }
 
 /// One line of a connection's message log, tagged with the tab whose work

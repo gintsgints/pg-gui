@@ -46,7 +46,7 @@ mod ui;
 mod view;
 
 use connection::ConnectionItem;
-use tab::{EditorTab, LogLine, Workspace};
+use tab::{Activity, EditorTab, LogLine, Outcome, Workspace};
 
 fn default_conn() -> String {
     let user = std::env::var("USER").unwrap_or_else(|_| "postgres".to_string());
@@ -472,6 +472,10 @@ pub struct PgGuiApp {
     /// their scripts. Only connections visited during this run are here; one
     /// parked by an earlier run is rebuilt from `config.parked_tabs` alone.
     workspaces: HashMap<String, Workspace>,
+    /// The marks the connection picker's entries were last built with (see
+    /// [`PgGuiApp::connection_marks`]); render rebuilds the items when the
+    /// parked connections' activity no longer matches them.
+    combo_marks: Vec<(String, &'static str)>,
     config: config::Config,
     /// Mtime of the config file after our last read or write; a different
     /// mtime on disk means it was edited externally and should be reloaded.
@@ -691,6 +695,7 @@ impl PgGuiApp {
             ai_running: false,
             next_tab_id,
             workspaces: HashMap::new(),
+            combo_marks: Vec::new(),
             config,
             config_disk_time: config::modified_time(),
             base_font_size: cx.theme().font_size,
@@ -1591,7 +1596,14 @@ impl PgGuiApp {
 }
 
 impl Render for PgGuiApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The picker's marks follow work on parked connections, which ends
+        // from callbacks that have no window to rebuild the items with.
+        if self.connection_marks() != self.combo_marks {
+            cx.defer_in(window, |this, window, cx| {
+                this.sync_connection_combo(window, cx);
+            });
+        }
         // Dialogs, sheets and notifications are drawn by gpui-component's own
         // `Root` plugin overlay, above this element.
         v_flex()

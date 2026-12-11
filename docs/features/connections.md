@@ -42,8 +42,13 @@ back the one the incoming connection last had, with the same tab selected.
 - **Nothing is stopped.** A parked tab keeps its live session: a query or
   script still running keeps going and reports into that tab's results and
   [message log](message-log.md), and an open transaction stays open so you
-  can Commit or Roll Back when you return. The status bar says when work on a
-  parked connection finishes or fails; the details wait in the tab's log.
+  can Commit or Roll Back when you return.
+- **Work on a parked connection stays in sight.** The status bar shows a
+  segment per parked connection with something going on — `2 running on
+  prod`, `open transaction on prod` — and, once its work ends, `prod: done`
+  or `prod: failed` until you go back. Click a segment to switch there. The
+  connection picker marks the same connections (`⟳ running`, `● open
+  transaction`). The details wait in the tab's log.
 - **Parked tabs survive a restart.** Their scripts, unsaved edits included,
   are kept in `config.json`; rows, logs and plans are not.
 - **The same file can be open under two connections**, as two separate tabs.

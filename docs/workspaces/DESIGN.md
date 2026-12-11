@@ -138,7 +138,7 @@ the index alignment in memory.
    guard, quit guard over parked tabs. e2e: `connections` scenarios for parking
    file tabs and restoring them; a database-backed one that switches away
    mid-run and finds the result on return.
-2. Background indicator (section 6).
+2. Background indicator (section 6) — **done**.
 3. Run tab (section 7), with `run_files` reporting per-file outcomes.
 
 Each phase ships on its own; phase 1 alone resolves the data-loss bug.

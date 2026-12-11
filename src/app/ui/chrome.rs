@@ -20,7 +20,7 @@ use gpui_component::{
     tooltip::Tooltip,
 };
 
-use crate::app::{PgGuiApp, format_elapsed};
+use crate::app::{Activity, Outcome, PgGuiApp, format_elapsed};
 
 /// Scroll and overflow state of the tab bar's strip of script tabs.
 #[derive(Default)]
@@ -123,6 +123,44 @@ impl PgGuiApp {
             .into_any_element()
     }
 
+    /// One segment per parked connection with something to report — work
+    /// in flight, an open transaction, or how its last run ended — so work
+    /// left going on another connection is never out of sight. Clicking one
+    /// switches to that connection.
+    fn render_background_activity(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        self.background_activity()
+            .into_iter()
+            .enumerate()
+            .map(|(n, (key, activity))| {
+                let label = self.key_label(&key);
+                let text = match activity {
+                    Activity::Running(count) => format!("{count} running on {label}"),
+                    Activity::Txn(_) => format!("open transaction on {label}"),
+                    Activity::Finished(Outcome::Done) => format!("{label}: done"),
+                    Activity::Finished(Outcome::Failed) => format!("{label}: failed"),
+                };
+                let failed = activity == Activity::Finished(Outcome::Failed);
+                let tip = format!("Switch to {label}");
+                h_flex()
+                    .id(("background-activity", n))
+                    .gap_1()
+                    .ml_3()
+                    .cursor_pointer()
+                    .when(failed, |this| this.text_color(cx.theme().danger))
+                    .hover(|this| this.text_color(cx.theme().foreground))
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.switch_to_key(&key, window, cx);
+                    }))
+                    .when(matches!(activity, Activity::Running(_)), |this| {
+                        this.child(Spinner::new().xsmall())
+                    })
+                    .child(text)
+                    .into_any_element()
+            })
+            .collect()
+    }
+
     pub(in crate::app) fn render_status_bar(
         &self,
         cx: &mut Context<Self>,
@@ -137,6 +175,7 @@ impl PgGuiApp {
             .text_sm()
             .text_color(cx.theme().muted_foreground)
             .child(self.render_run_indicator())
+            .children(self.render_background_activity(cx))
             .child(div().flex_1())
             .child(
                 div()

@@ -16,7 +16,7 @@ use gpui_component::{
 };
 
 use crate::app::params::Action;
-use crate::app::{BottomView, PgGuiApp, mask_credentials};
+use crate::app::{BottomView, Outcome, PgGuiApp, mask_credentials};
 use crate::{
     CancelQuery, Commit, ExplainAnalyze, ExplainPlan, Rollback, RunQuery, RunScripts,
     ToggleAutocommit, db, params, plan, statement,
@@ -310,7 +310,7 @@ impl PgGuiApp {
             Err(err) => {
                 self.push_log(tab_id, format!("EXPLAIN: {err}"));
                 let Settled::Shown(ix) = settled else {
-                    self.note_background(tab_id, "could not read the plan", cx);
+                    self.note_background(tab_id, "could not read the plan", Outcome::Failed, cx);
                     return;
                 };
                 self.bottom_view = BottomView::Log;
@@ -337,7 +337,7 @@ impl PgGuiApp {
             tab.result.plan_focus = None;
         }
         let Settled::Shown(ix) = settled else {
-            self.note_background(tab_id, &status, cx);
+            self.note_background(tab_id, &status, Outcome::Done, cx);
             return;
         };
         self.bottom_view = BottomView::Plan;
@@ -704,12 +704,28 @@ impl PgGuiApp {
     }
 
     /// Report work that finished on a tab parked with another connection:
-    /// a status line naming the connection, since it is not on screen. The
-    /// details are in that tab's log.
-    fn note_background(&mut self, tab_id: u64, what: &str, cx: &mut Context<Self>) {
+    /// a status line naming the connection, since it is not on screen, and
+    /// the outcome on its workspace, which the status bar keeps showing
+    /// until the connection is selected again. The details are in that
+    /// tab's log.
+    fn note_background(
+        &mut self,
+        tab_id: u64,
+        what: &str,
+        outcome: Outcome,
+        cx: &mut Context<Self>,
+    ) {
         let Some(key) = self.parked_key_of(tab_id).map(str::to_string) else {
             return;
         };
+        if let Some(workspace) = self.workspaces.get_mut(&key) {
+            // A failure stays reported until it is seen, whatever finishes
+            // after it.
+            if workspace.outcome != Some(Outcome::Failed) {
+                workspace.outcome = Some(outcome);
+            }
+        }
+        cx.notify();
         let summary = what.lines().next().unwrap_or_default();
         self.set_status(
             format!("{} (background): {summary}", self.key_label(&key)),
@@ -865,6 +881,7 @@ impl PgGuiApp {
             self.note_background(
                 tab_id,
                 &format!("{scope} finished in {elapsed:.0?}, {statements} statement(s)"),
+                Outcome::Done,
                 cx,
             );
             return;
@@ -937,7 +954,7 @@ impl PgGuiApp {
         let Some(ix) = shown else {
             // Parked: no dialog over a connection the error has nothing to do
             // with; the full error waits in the tab's log.
-            self.note_background(tab_id, &format!("error: {summary}"), cx);
+            self.note_background(tab_id, &format!("error: {summary}"), Outcome::Failed, cx);
             return;
         };
         if ix == self.active_tab {

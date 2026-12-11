@@ -10,7 +10,7 @@
 
 use serde_json::Value;
 
-use crate::harness::{App, Field, Key};
+use crate::harness::{self, App, Field, Key, Mod};
 
 const FIRST_URL: &str = "postgres://e2e@127.0.0.1:1/first";
 const SECOND_URL: &str = "postgres://e2e@127.0.0.1:1/second";
@@ -137,6 +137,54 @@ fn legacy_park_is_restored() {
         c["connection_string"] == FIRST_URL
             && scripts(c) == [FIRST_SCRIPT]
             && parked(c, "second") == ["select 2;"]
+    });
+
+    app.quit();
+}
+
+/// Work left running on a parked connection shows in the status bar, which
+/// then reports how it ended and switches back there when clicked. The
+/// "server" is a local socket that accepts connections and never answers, so
+/// the run stays in its connection handshake until the socket is closed —
+/// which fails it.
+#[test]
+fn background_run_shows_in_status_bar() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a silent listener");
+    let port = listener.local_addr().expect("listener address").port();
+    let slow_url = format!("postgres://e2e@127.0.0.1:{port}/slow");
+    let mut app = App::launch_prepared(|_, seed| {
+        seed["connection_string"] = Value::from(slow_url.as_str());
+        seed["recent_connections"] = serde_json::json!([
+            { "name": "slow", "url": slow_url },
+            { "name": "second", "url": SECOND_URL },
+        ]);
+        seed["tabs"] = serde_json::json!([{ "script": "select 1;", "file": null }]);
+    });
+
+    app.press(&[Mod::Cmd], Key::Return);
+    app.click_submenu("Connection", "Recent", "second");
+    app.wait_for_config("switched to second", |c| {
+        c["connection_string"] == SECOND_URL
+    });
+    app.wait_for(
+        "the background run in the status bar",
+        harness::REACT_TIMEOUT,
+        |app| app.status_bar_text().contains("running on slow"),
+    );
+
+    // Closing the socket resets the pending connection, failing the run.
+    drop(listener);
+    app.wait_for(
+        "the background failure in the status bar",
+        harness::REACT_TIMEOUT,
+        |app| app.status_bar_text().contains("slow: failed"),
+    );
+
+    app.click_text("the background segment", |text| {
+        text.contains("slow: failed")
+    });
+    app.wait_for_config("back on slow", |c| {
+        c["connection_string"] == slow_url.as_str()
     });
 
     app.quit();

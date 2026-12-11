@@ -110,6 +110,7 @@ top edge, which gpui-component puts a tenth of the window's height down.
 | Test | What it checks |
 |---|---|
 | `recent_menu_switches_tabs` | With an untitled and a file tab on `first` (the file one selected), Recent ▸ `second` parks both — the file tab with its file — and starts `second` on a blank tab; a script typed there is parked when switching back, `first`'s tabs return in order with the file tab selected, and switching again restores `second`'s. |
+| `background_run_shows_in_status_bar` | A run started on `slow` — a local socket that accepts connections and never answers, so the run hangs in its handshake — keeps going after Recent ▸ `second`, and the status bar reads `running on slow`; closing the socket fails it (`slow: failed`), and clicking that segment switches back to `slow`. |
 | `legacy_park_is_restored` | A `parked_tabs` entry in the old shape (a list of untitled scripts with slots) comes back when its connection is selected. |
 | `new_connection_dialog_creates_and_switches` | New Connection… with a name, host, port, database and user saves and selects it on a blank tab, parking `first`'s script; Recent ▸ `first` brings the script back. |
 | `new_connection_dialog_builds_url_from_fields` | Every field reaches the saved URL: the password percent-encoded (`s%40cret`), the schema as `options=-c search_path=app`. |

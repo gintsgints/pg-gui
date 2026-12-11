@@ -21,7 +21,7 @@ use gpui_component::{
 };
 
 use crate::app::{
-    PgGuiApp, Workspace, default_conn, mask_credentials, percent_decode, percent_encode,
+    Activity, PgGuiApp, Workspace, default_conn, mask_credentials, percent_decode, percent_encode,
     record_recent,
 };
 use crate::{Connect, CopyConnection, EditConnection, NewConnection, config, db};
@@ -49,21 +49,44 @@ impl SearchableListItem for ConnectionItem {
 }
 
 /// The combobox items for the current recent-connections list, most recent
-/// first — the same order as the Connection ▸ Recent menu.
-fn connection_items(recents: &[config::RecentConnection]) -> SearchableVec<ConnectionItem> {
+/// first — the same order as the Connection ▸ Recent menu. A connection in
+/// `marks` carries its mark after the name, so a parked connection with work
+/// going on shows it in the list.
+fn connection_items(
+    recents: &[config::RecentConnection],
+    marks: &[(String, &'static str)],
+) -> SearchableVec<ConnectionItem> {
     SearchableVec::new(
         recents
             .iter()
-            .map(|c| ConnectionItem {
-                key: c.key().to_string().into(),
-                label: if c.name.is_empty() {
-                    mask_credentials(&c.url).into()
+            .map(|c| {
+                let name = if c.name.is_empty() {
+                    mask_credentials(&c.url)
                 } else {
-                    c.name.clone().into()
-                },
+                    c.name.clone()
+                };
+                let label = match marks.iter().find(|(key, _)| key == c.key()) {
+                    Some((_, mark)) => format!("{name}  {mark}"),
+                    None => name,
+                };
+                ConnectionItem {
+                    key: c.key().to_string().into(),
+                    label: label.into(),
+                }
             })
             .collect::<Vec<_>>(),
     )
+}
+
+/// The picker's mark for a parked connection's activity: work in flight,
+/// or an open transaction. A finished run leaves no mark there — the status
+/// bar reports it.
+fn activity_mark(activity: Activity) -> Option<&'static str> {
+    match activity {
+        Activity::Running(_) => Some("⟳ running"),
+        Activity::Txn(_) => Some("● open transaction"),
+        Activity::Finished(_) => None,
+    }
 }
 
 /// The Test Connection outcome, shown inline in the New Connection dialog
@@ -402,7 +425,7 @@ impl PgGuiApp {
     ) {
         let connections = cx.new(|cx| {
             ComboboxState::new(
-                connection_items(&config.recent_connections),
+                connection_items(&config.recent_connections, &[]),
                 vec![IndexPath::default()],
                 window,
                 cx,
@@ -436,7 +459,9 @@ impl PgGuiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let items = connection_items(&self.config.recent_connections);
+        let marks = self.connection_marks();
+        let items = connection_items(&self.config.recent_connections, &marks);
+        self.combo_marks = marks;
         let active = Self::active_key(&self.config);
         let selected = self
             .config
@@ -818,6 +843,7 @@ impl PgGuiApp {
                 tabs,
                 active_tab,
                 log,
+                outcome: None,
             },
         );
     }
@@ -921,6 +947,53 @@ impl PgGuiApp {
             tab.progress = None;
             tab.result.has_more = false;
         }
+    }
+
+    /// The parked connections with something to report, in the order of the
+    /// recent list (the picker's), then any it no longer holds by key.
+    pub(in crate::app) fn background_activity(&self) -> Vec<(String, Activity)> {
+        let mut found: Vec<(String, Activity)> = self
+            .workspaces
+            .iter()
+            .filter_map(|(key, workspace)| Some((key.clone(), workspace.activity()?)))
+            .collect();
+        let rank = |key: &str| {
+            self.config
+                .recent_connections
+                .iter()
+                .position(|c| c.key() == key)
+                .unwrap_or(usize::MAX)
+        };
+        found.sort_by(|(a, _), (b, _)| rank(a).cmp(&rank(b)).then_with(|| a.cmp(b)));
+        found
+    }
+
+    /// The picker marks the parked connections' activity calls for.
+    pub(in crate::app) fn connection_marks(&self) -> Vec<(String, &'static str)> {
+        self.background_activity()
+            .into_iter()
+            .filter_map(|(key, activity)| Some((key, activity_mark(activity)?)))
+            .collect()
+    }
+
+    /// Switch to the saved connection with `key`, as picking it from the
+    /// Recent menu does. A key no longer in the recent list is a no-op.
+    pub(in crate::app) fn switch_to_key(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((url, name)) = self
+            .config
+            .recent_connections
+            .iter()
+            .find(|c| c.key() == key)
+            .map(|c| (c.url.clone(), c.name.clone()))
+        else {
+            return;
+        };
+        self.apply_connection(&url, &name, None, window, cx);
     }
 
     /// How a connection key reads in a message: the saved name, or the
@@ -1098,7 +1171,34 @@ impl PgGuiApp {
 
 #[cfg(test)]
 mod tests {
-    use super::ConnectionParts;
+    use super::{ConnectionParts, connection_items};
+    use crate::config::RecentConnection;
+    use gpui_component::IndexPath;
+    use gpui_component::searchable_list::{SearchableListDelegate as _, SearchableListItem as _};
+
+    /// A marked connection carries its mark after its name; the item's
+    /// value stays the bare key, so picking it still finds the connection.
+    #[test]
+    fn marked_connection_items_keep_their_key() {
+        let recents = [
+            RecentConnection {
+                name: "prod".to_string(),
+                url: "postgres://a@prod/db".to_string(),
+            },
+            RecentConnection {
+                name: String::new(),
+                url: "postgres://a:secret@dev/db".to_string(),
+            },
+        ];
+        let items = connection_items(&recents, &[("prod".to_string(), "⟳ running")]);
+        let items: Vec<_> = (0..2)
+            .filter_map(|row| items.item(IndexPath::default().row(row)))
+            .collect();
+        assert_eq!(items[0].title().as_ref(), "prod  ⟳ running");
+        assert_eq!(items[0].value().as_ref(), "prod");
+        assert_eq!(items[1].title().as_ref(), "postgres://****:****@dev/db");
+        assert_eq!(items[1].value().as_ref(), "postgres://a:secret@dev/db");
+    }
 
     #[test]
     fn masked_url_stars_only_the_password() {
