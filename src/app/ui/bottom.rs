@@ -241,6 +241,9 @@ impl PgGuiApp {
                     .min_h(px(0.))
                     .overflow_y_scroll()
                     .track_scroll(&self.log_scroll)
+                    // Scrolling moves the handle's offset without a notify;
+                    // re-render so the jump-to-end button's state follows.
+                    .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
                     .font_family(cx.theme().mono_font_family.clone())
                     .text_size(cx.theme().mono_font_size)
                     .child(body),
@@ -257,6 +260,18 @@ impl PgGuiApp {
                             .disabled(empty)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.clear_shown_log();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("log-to-end")
+                            .outline()
+                            .small()
+                            .label("↓")
+                            .tooltip("Scroll to last line")
+                            .disabled(empty || self.log_at_bottom())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.log_scroll.scroll_to_bottom();
                                 cx.notify();
                             })),
                     )
