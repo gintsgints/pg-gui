@@ -35,21 +35,28 @@ entries pointing at the same server stay distinguishable in the combobox.
 
 ## What switching connection does
 
-Untitled tabs and query output belong to the connection, not to the window:
+Every tab belongs to the connection it was opened under — untitled tabs and
+tabs on a file alike. Switching connection parks the whole tab bar and brings
+back the one the incoming connection last had, with the same tab selected.
 
-- **Untitled tabs are parked.** They have no file, so nothing can be lost and
-  nothing needs prompting; they come back — in the tab-bar slot they were
-  taken from — when you return to that connection. The scripts are persisted
-  in `config.json`, because for an untitled tab that is the only copy of the
-  text.
-- **Every tab's results are parked** too — rows, log and plan alike — so a
-  tab's [message log](message-log.md) never describes a server it was not run
-  against.
-- **A tab backed by a file stays open** throughout. Only its results swap.
+- **Nothing is stopped.** A parked tab keeps its live session: a query or
+  script still running keeps going and reports into that tab's results and
+  [message log](message-log.md), and an open transaction stays open so you
+  can Commit or Roll Back when you return. The status bar says when work on a
+  parked connection finishes or fails; the details wait in the tab's log.
+- **Parked tabs survive a restart.** Their scripts, unsaved edits included,
+  are kept in `config.json`; rows, logs and plans are not.
+- **The same file can be open under two connections**, as two separate tabs.
+  If one saves while the other has unsaved edits, the other is flagged as
+  changed on disk and asks before overwriting, as with any external edit.
+  Renaming or deleting a file in the files panel follows into parked tabs.
 
-Editing the connection you are currently on is not a switch: the tabs and the
-output stay put.
+Editing the connection you are currently on is not a switch: the tabs stay
+put. If the edit changes the URL, their sessions belong to the old server
+and are closed — when a tab is still running or has an open transaction,
+pg-gui asks first (**Stop & Apply** stops the runs and rolls the
+transactions back).
 
-Closing an untitled tab *does* lose its script, so that gets a prompt — with
-Save As — even though parking one does not. A quit keeps every untitled
-buffer, parked or not.
+Closing an untitled tab loses its script, so that gets a prompt — with
+Save As. Quitting asks about unsaved files on every connection, parked ones
+included, and names the connection each is under.

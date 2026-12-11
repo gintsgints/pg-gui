@@ -450,6 +450,7 @@ impl PgGuiApp {
                 self.set_tab_path(ix, to.join(rest), window, cx);
             }
         }
+        self.repath_parked_tabs(from, Some(&to));
         // The panel re-scans on a timer; show the new name now.
         self.tree_signature = 0;
         self.load_tree(cx);
@@ -563,11 +564,58 @@ impl PgGuiApp {
             Self::set_sql_features(&editor, true, self.lsp.as_ref(), cx);
             self.refresh_dirty(ix, cx);
         }
+        self.repath_parked_tabs(path, None);
         self.update_window_title(window);
         self.tree_signature = 0;
         self.load_tree(cx);
         self.save_config();
         self.set_status(format!("Deleted {}", path.display()), cx);
+    }
+
+    /// Follow a rename of `from` to `to` — or its deletion, when `to` is
+    /// `None` — in the tabs parked with other connections, as
+    /// [`Self::rename_path`] and [`Self::delete_path`] do for the tab bar.
+    /// Otherwise a parked tab would save to the old path on its return,
+    /// re-creating what was renamed or deleted. Their editors pick up a
+    /// changed kind (SQL or plain text) when the language server is
+    /// re-attached on the switch back.
+    fn repath_parked_tabs(&mut self, from: &Path, to: Option<&Path>) {
+        for (key, parked) in &mut self.config.parked_tabs {
+            // Live tabs are index-aligned with the mirror; a park from an
+            // earlier run has the mirror only.
+            let mut live = self
+                .workspaces
+                .get_mut(key)
+                .filter(|workspace| workspace.tabs.len() == parked.tabs.len());
+            for (ix, script) in parked.tabs.iter_mut().enumerate() {
+                let Some(rest) = script
+                    .file
+                    .as_deref()
+                    .and_then(|file| file.strip_prefix(from).ok())
+                    .map(Path::to_path_buf)
+                else {
+                    continue;
+                };
+                let moved = to.map(|to| {
+                    if rest.as_os_str().is_empty() {
+                        to.to_path_buf()
+                    } else {
+                        to.join(&rest)
+                    }
+                });
+                script.disk_time = moved.as_deref().and_then(file_mtime);
+                script.file.clone_from(&moved);
+                if let Some(tab) = live.as_mut().map(|workspace| &mut workspace.tabs[ix]) {
+                    tab.disk_time = script.disk_time;
+                    if moved.is_none() {
+                        // Untitled now, which is never dirty or diverged.
+                        tab.dirty = false;
+                        tab.diverged = false;
+                    }
+                    tab.path = moved;
+                }
+            }
+        }
     }
 
     /// Pick the working directory shown in the files side panel.

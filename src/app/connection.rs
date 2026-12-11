@@ -1,8 +1,7 @@
 //! Connections: the title-bar picker, the new/edit dialog and its live test,
-//! and switching — which parks one connection's untitled tabs and output and
-//! brings back the next one's.
+//! and switching — which parks one connection's tabs, sessions and output
+//! and brings back the next one's.
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::rc::Rc;
 
@@ -21,9 +20,8 @@ use gpui_component::{
     v_flex,
 };
 
-use crate::app::output::retag_log;
 use crate::app::{
-    ParkedResults, PgGuiApp, default_conn, mask_credentials, percent_decode, percent_encode,
+    PgGuiApp, Workspace, default_conn, mask_credentials, percent_decode, percent_encode,
     record_recent,
 };
 use crate::{Connect, CopyConnection, EditConnection, NewConnection, config, db};
@@ -746,11 +744,11 @@ impl PgGuiApp {
         self.apply_connection(&action.url, &action.name, None, window, cx);
     }
 
-    /// Move the untitled tabs and the query output from `previous` into the
-    /// park, then bring back whatever `key` last had. Both are
-    /// [`config::connection_key`]s, not urls. The tabs backed by a file stay
-    /// open throughout — only their results and plans, and the connection's
-    /// log, are swapped, since those describe the server that produced them.
+    /// Park the tabs of `previous` whole — editors, sessions, output and the
+    /// connection's log — and bring back whatever `key` last had. Both are
+    /// [`config::connection_key`]s, not urls. Nothing is torn down: a run in
+    /// flight on a parked tab keeps going and reports into it, and an open
+    /// transaction stays open for Commit or Rollback on return.
     pub(in crate::app) fn swap_connection_tabs(
         &mut self,
         previous: &str,
@@ -758,137 +756,198 @@ impl PgGuiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Follow the selection by id: the index shifts as untitled tabs leave
-        // and arrive. An untitled tab that is itself parked leaves nothing to
-        // return to, so the first tab takes over.
         let active_id = self.tabs.get(self.active_tab).map(|tab| tab.id);
         // An empty previous connection has no park to be filed under (and
         // could never be selected again to get them back), so its tabs simply
-        // carry over.
-        if !previous.is_empty() {
-            self.park_connection_tabs(previous);
+        // carry over and keep the selection.
+        let carried = previous.is_empty();
+        if !carried {
+            self.park_workspace(previous);
         }
-        self.restore_connection_tabs(key, window, cx);
+        let restored = self.restore_workspace(key, window, cx);
         if self.tabs.is_empty() {
             self.add_tab(String::new(), None, window, cx);
         }
-        let ix = active_id
-            .and_then(|id| self.tab_index_by_id(id))
-            .unwrap_or(0);
-        self.activate_tab(ix, window, cx);
+        let ix = if carried {
+            active_id.and_then(|id| self.tab_index_by_id(id))
+        } else {
+            restored
+        };
+        // A tab parked across a save of its file — from the same file's tab
+        // on another connection, or another editor — is behind the disk now.
+        self.check_tab_files(window, cx);
+        self.activate_tab(ix.unwrap_or(0), window, cx);
     }
 
-    /// Take the untitled tabs out of the tab bar and every tab's output off
-    /// the tabs, filing both under the connection key `key`.
-    fn park_connection_tabs(&mut self, key: &str) {
-        let mut parked = Vec::new();
-        let mut results = ParkedResults::default();
-        // Walking from the back keeps a removal from shifting the tabs still
-        // to be visited, so the recorded slot is the tab's original one —
-        // which is what re-inserting them in ascending order needs.
-        for ix in (0..self.tabs.len()).rev() {
-            if let Some(path) = self.tabs[ix].path.clone() {
-                results
-                    .files
-                    .insert(path, std::mem::take(&mut self.tabs[ix].result));
-            } else {
-                let tab = self.tabs.remove(ix);
-                let script = self.config.tabs.remove(ix).script;
-                parked.push(config::ParkedTab { script, index: ix });
-                results.untitled.push((tab.id, tab.result));
+    /// Take every tab off the tab bar, with the connection's log, and file
+    /// them under `key`; their scripts go to `config.parked_tabs`.
+    fn park_workspace(&mut self, key: &str) {
+        // The mirror's mtimes are otherwise only synced on save.
+        for (cfg, tab) in self.config.tabs.iter_mut().zip(&self.tabs) {
+            cfg.disk_time = tab.disk_time;
+        }
+        let mut tabs = std::mem::take(&mut self.tabs);
+        let mut scripts = std::mem::take(&mut self.config.tabs);
+        let mut log = std::mem::take(&mut self.conn_log);
+        let mut active_tab = self.active_tab.min(tabs.len().saturating_sub(1));
+        self.active_tab = 0;
+        // The active connection never holds a park, so there is normally
+        // nothing here; should there be, its tabs go first rather than lost.
+        if let Some(stale) = self.workspaces.remove(key) {
+            let stale_scripts = self.config.parked_tabs.remove(key).map(|p| p.tabs);
+            if let Some(mut stale_scripts) = stale_scripts.filter(|s| s.len() == stale.tabs.len()) {
+                active_tab += stale.tabs.len();
+                stale_scripts.append(&mut scripts);
+                scripts = stale_scripts;
+                let mut stale_tabs = stale.tabs;
+                stale_tabs.append(&mut tabs);
+                tabs = stale_tabs;
+                log.extend(stale.log);
             }
         }
-        parked.reverse();
-        results.untitled.reverse();
-        results.log = std::mem::take(&mut self.conn_log);
-        self.config.parked_tabs.insert(key.to_string(), parked);
-        self.parked_results.insert(key.to_string(), results);
+        self.config.parked_tabs.insert(
+            key.to_string(),
+            config::ParkedWorkspace {
+                tabs: scripts,
+                active_tab,
+            },
+        );
+        self.workspaces.insert(
+            key.to_string(),
+            Workspace {
+                tabs,
+                active_tab,
+                log,
+            },
+        );
     }
 
-    /// Put the untitled tabs parked under `key` back where they were and hand
-    /// every tab the output it last had on that connection.
-    fn restore_connection_tabs(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let parked = self.config.parked_tabs.remove(key).unwrap_or_default();
-        let mut results = self.parked_results.remove(key).unwrap_or_default();
-        // The two lists only line up when they were parked together; an
-        // externally edited config can leave the scripts without their output.
-        let aligned = results.untitled.len() == parked.len();
-        // A restored tab is a new tab with a new id; its log lines follow it.
-        let mut ids = HashMap::new();
-        for (n, tab) in parked.into_iter().enumerate() {
-            let ix = self.insert_tab_at(
-                tab.index,
-                config::ScriptTab {
-                    script: tab.script,
-                    file: None,
-                    disk_time: None,
-                },
+    /// Append the tabs parked under `key` to the tab bar: the live ones when
+    /// the connection was parked during this run, otherwise new tabs built
+    /// from the scripts in `config.parked_tabs`. Returns the index of the tab
+    /// that was selected when they were parked.
+    fn restore_workspace(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let parked = self.config.parked_tabs.remove(key);
+        let offset = self.tabs.len();
+        if let Some(workspace) = self.workspaces.remove(key) {
+            if workspace.tabs.is_empty() {
+                return None;
+            }
+            // The mirror is index-aligned with the live tabs; should an
+            // external edit have broken that, the live buffers are the truth.
+            let scripts = match parked {
+                Some(parked) if parked.tabs.len() == workspace.tabs.len() => parked.tabs,
+                _ => workspace
+                    .tabs
+                    .iter()
+                    .map(|tab| config::ScriptTab {
+                        script: tab.editor.read(cx).value().to_string(),
+                        file: tab.path.clone(),
+                        disk_time: tab.disk_time,
+                    })
+                    .collect(),
+            };
+            let active = workspace.active_tab.min(workspace.tabs.len() - 1);
+            self.tabs.extend(workspace.tabs);
+            self.config.tabs.extend(scripts);
+            self.conn_log.extend(workspace.log);
+            return Some(offset + active);
+        }
+        let parked = parked.filter(|parked| !parked.tabs.is_empty())?;
+        let active = parked.active_tab.min(parked.tabs.len() - 1);
+        for mut script in parked.tabs {
+            // A file deleted meanwhile leaves its text in an untitled tab,
+            // as at launch.
+            if script.file.as_ref().is_some_and(|path| !path.exists()) {
+                script.file = None;
+            }
+            let id = self.next_tab_id;
+            self.next_tab_id += 1;
+            let tab = Self::build_tab(
+                &script,
+                Self::launch_baseline(&script),
+                id,
+                self.config.autocommit,
                 window,
                 cx,
             );
-            if aligned {
-                let (id, result) = std::mem::take(&mut results.untitled[n]);
-                ids.insert(id, self.tabs[ix].id);
-                self.tabs[ix].result = result;
+            if let Some(client) = &self.lsp {
+                Self::set_sql_features(&tab.editor, tab.is_sql(), Some(client), cx);
             }
+            self.tabs.push(tab);
+            self.config.tabs.push(script);
         }
-        for tab in &mut self.tabs {
-            if let Some(path) = &tab.path
-                && let Some(result) = results.files.remove(path)
-            {
-                tab.result = result;
-            }
-        }
-        // Usually the log is empty here, parked a moment ago; when the
-        // previous connection had no key to park under, its lines carry over
-        // like its tabs do, after the older ones coming back.
-        let mut log = results.log;
-        retag_log(&mut log, &ids);
-        // Lines whose tab did not come back (the scripts and their output
-        // fell out of step) belong to no open tab, so no view could show them.
-        log.retain(|line| self.tabs.iter().any(|tab| tab.id == line.tab));
-        log.extend(std::mem::take(&mut self.conn_log));
-        self.conn_log = log;
+        Some(offset + active)
     }
 
-    /// Bring the scripts parked under `key` into the tab bar without touching
+    /// Bring the tabs parked under `key` onto the tab bar without touching
     /// the tabs already there. Renaming the connection we are on onto a name
     /// some other entry held takes that name's park over, and the active
-    /// connection never holds one — so those scripts have to come home or
-    /// they become unreachable. Only the scripts do: the rows and logs in
-    /// that park were produced on a different connection.
-    fn adopt_parked_scripts(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.parked_results.remove(key);
-        let parked = self.config.parked_tabs.remove(key).unwrap_or_default();
-        if parked.is_empty() {
+    /// connection never holds one — so those tabs have to come home or they
+    /// become unreachable. Their sessions were opened on the other entry's
+    /// server, so they are dropped.
+    fn adopt_parked_tabs(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let first = self.tabs.len();
+        if self.restore_workspace(key, window, cx).is_none() {
             return;
         }
-        // Inserting ahead of the selected tab shifts its index, so the
-        // selection is followed by id, as in `swap_connection_tabs`.
-        let active_id = self.tabs.get(self.active_tab).map(|tab| tab.id);
-        for tab in parked {
-            self.insert_tab_at(
-                tab.index,
-                config::ScriptTab {
-                    script: tab.script,
-                    file: None,
-                    disk_time: None,
-                },
-                window,
-                cx,
-            );
-        }
-        let ix = active_id
-            .and_then(|id| self.tab_index_by_id(id))
-            .unwrap_or(0);
-        self.activate_tab(ix, window, cx);
+        self.drop_sessions(first..self.tabs.len(), window, cx);
+        cx.notify();
     }
 
-    /// Switch to `url` (saved under `name`, which may be empty): remember
-    /// it, persist, and restart the language server so completions follow
-    /// the new database's schema. `replacing` is the recent entry this is an
-    /// edit of, if any — editing the connection we are on is not a switch,
-    /// so its tabs and output stay put however the url or name changes.
+    /// Drop the sessions of the tabs in `range`, cancelling whatever runs on
+    /// them; open transactions roll back as their connections close. The
+    /// bumped epoch makes work still in flight discard its session when it
+    /// returns, since that session belongs to a server the tab has left.
+    pub(in crate::app) fn drop_sessions(
+        &mut self,
+        range: std::ops::Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for ix in range {
+            let tab = &mut self.tabs[ix];
+            if let Some(token) = tab.cancel.take() {
+                Self::cancel_in_background(token, window, cx);
+            }
+            tab.epoch += 1;
+            tab.session = None;
+            tab.running = false;
+            tab.progress = None;
+            tab.result.has_more = false;
+        }
+    }
+
+    /// How a connection key reads in a message: the saved name, or the
+    /// masked url of an unnamed connection (whose key is its url).
+    pub(in crate::app) fn key_label(&self, key: &str) -> String {
+        if self.config.recent_connections.iter().any(|c| c.name == key) {
+            key.to_string()
+        } else {
+            mask_credentials(key)
+        }
+    }
+
+    /// How many tabs on the tab bar have work in flight or an open
+    /// transaction — what re-pointing the connection would end.
+    fn tabs_busy(&self) -> usize {
+        self.tabs
+            .iter()
+            .filter(|tab| tab.running || tab.session.as_ref().is_some_and(db::Session::in_txn))
+            .count()
+    }
+
+    /// Switch to `url` (saved under `name`, which may be empty). Selecting a
+    /// different connection parks this one's tabs with their sessions; an
+    /// edit of the connection we are on (`replacing` is the recent entry it
+    /// started from) keeps the tabs, but when it changes the url their
+    /// sessions point at the old server and have to go — so that asks first
+    /// if any of them is running or inside a transaction.
     fn apply_connection(
         &mut self,
         url: &str,
@@ -900,29 +959,122 @@ impl PgGuiApp {
         if url.is_empty() {
             return;
         }
-        // Every tab's session belongs to the previous server; tear them all
-        // down (rolling back any open transaction) so the next Run reconnects.
-        // Bumping the epoch discards any query still in flight against the old
-        // server when it returns.
-        self.db_epoch += 1;
-        for tab in &mut self.tabs {
-            tab.session = None;
-            tab.running = false;
-            tab.progress = None;
-            tab.cancel = None;
-            tab.result.has_more = false;
-        }
         let previous = Self::active_key(&self.config);
+        let key = record_recent(
+            &mut self.config.recent_connections.clone(),
+            url,
+            name,
+            replacing,
+        );
+        let switching = key != previous && replacing != Some(previous.as_str());
+        let repointing = !switching && url != self.config.connection_string;
+        let busy = self.tabs_busy();
+        if repointing && busy > 0 {
+            Self::prompt_repoint(busy, url, name, replacing, window, cx);
+        } else {
+            self.commit_connection(url, name, replacing, window, cx);
+        }
+    }
+
+    /// Ask before re-pointing the connection we are on while `busy` of its
+    /// tabs are running or holding a transaction open: the new url means new
+    /// sessions, so those runs stop and those transactions roll back.
+    fn prompt_repoint(
+        busy: usize,
+        url: &str,
+        name: &str,
+        replacing: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let message = if busy == 1 {
+            "A tab is still running or has an open transaction. Applying the new connection \
+             settings stops the run and rolls the transaction back."
+                .to_string()
+        } else {
+            format!(
+                "{busy} tabs are still running or have open transactions. Applying the new \
+                 connection settings stops the runs and rolls the transactions back."
+            )
+        };
+        let (url, name, replacing) = (
+            url.to_string(),
+            name.to_string(),
+            replacing.map(str::to_string),
+        );
+        let app = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let apply = app.clone();
+            let (url, name, replacing) = (url.clone(), name.clone(), replacing.clone());
+            dialog.title("Connection in use").w(px(460.)).child(
+                v_flex()
+                    .gap_4()
+                    .pb_2()
+                    .child(div().text_sm().child(message.clone()))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .justify_end()
+                            .child(Button::new("cancel").label("Cancel").on_click(
+                                |_, window, cx| {
+                                    window.close_dialog(cx);
+                                },
+                            ))
+                            .child(
+                                Button::new("apply")
+                                    .danger()
+                                    .label("Stop & Apply")
+                                    .on_click(move |_, window, cx| {
+                                        window.close_dialog(cx);
+                                        apply
+                                            .update(cx, |this, cx| {
+                                                this.commit_connection(
+                                                    &url,
+                                                    &name,
+                                                    replacing.as_deref(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })
+                                            .ok();
+                                    }),
+                            ),
+                    ),
+            )
+        });
+    }
+
+    /// The switch itself: remember the connection, move the tabs, persist,
+    /// and restart the language server so completions follow the new
+    /// database's schema.
+    fn commit_connection(
+        &mut self,
+        url: &str,
+        name: &str,
+        replacing: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let previous = Self::active_key(&self.config);
+        let repointed = url != self.config.connection_string;
         self.config.connection_string = url.to_string();
         let key = record_recent(&mut self.config.recent_connections, url, name, replacing);
-        // Untitled tabs and query output belong to the connection they were
-        // opened and run against, so they travel with it rather than with the
-        // window. The connection is identified by its key: re-pointing or
-        // renaming the one we are on leaves the tabs alone.
+        // Tabs belong to the connection they were opened under, so they
+        // travel with it rather than with the window. The connection is
+        // identified by its key: re-pointing or renaming the one we are on
+        // leaves the tabs where they are.
         if key != previous && replacing != Some(previous.as_str()) {
             self.swap_connection_tabs(&previous, &key, window, cx);
-        } else if key != previous {
-            self.adopt_parked_scripts(&key, window, cx);
+        } else {
+            if repointed {
+                self.drop_sessions(0..self.tabs.len(), window, cx);
+            }
+            if key != previous {
+                self.adopt_parked_tabs(&key, window, cx);
+            }
         }
         self.save_config();
         self.refresh_menus(cx);
@@ -940,6 +1092,7 @@ impl PgGuiApp {
             name.to_string()
         };
         self.set_status(format!("Connecting to {label}"), cx);
+        cx.notify();
     }
 }
 

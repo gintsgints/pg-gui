@@ -63,7 +63,7 @@ cancellable too.
 Each tab holds its own live session, so its transaction state and autocommit
 setting are its own — see [Transactions](transactions.md).
 
-Query output belongs to the connection, not to the window. Switching
-connection parks every tab's rows, log and plan under the outgoing
-connection's key and brings back whatever the incoming one last had, so a
-tab's log never describes a server it was not run against.
+Tabs belong to the connection they were opened under. Switching connection
+parks them with their sessions, so a run keeps going in the background and
+its rows, log and plan are there when you come back — see
+[Connections](connections.md#what-switching-connection-does).

@@ -95,8 +95,9 @@ snippet one needs none.
 ### `connections`: saved connections and switching
 
 No database needed: both connections point at `127.0.0.1:1`, where nothing
-listens, which is all a switch needs. Untitled tabs belong to the connection,
-so switching parks them in `config.json`'s `parked_tabs` under the outgoing
+listens, which is all a switch needs. Every tab belongs to the connection it
+was opened under, so switching parks the whole tab bar in `config.json`'s
+`parked_tabs` (`{ "tabs": [...], "active_tab": n }`) under the outgoing
 connection's name and brings back the incoming one's; the scenarios check
 both lists. Connection ▸ Recent is a native submenu, clicked with
 `click_submenu`. The New Connection dialog's fields have no tab order, so
@@ -108,7 +109,8 @@ top edge, which gpui-component puts a tenth of the window's height down.
 
 | Test | What it checks |
 |---|---|
-| `recent_menu_switches_untitled_tabs` | With an untitled and a file tab on `first`, Recent ▸ `second` parks the untitled tab and keeps the file tab; a tab typed on `second` is parked when switching back, `first`'s returns to its old slot, and switching again restores `second`'s. |
+| `recent_menu_switches_tabs` | With an untitled and a file tab on `first` (the file one selected), Recent ▸ `second` parks both — the file tab with its file — and starts `second` on a blank tab; a script typed there is parked when switching back, `first`'s tabs return in order with the file tab selected, and switching again restores `second`'s. |
+| `legacy_park_is_restored` | A `parked_tabs` entry in the old shape (a list of untitled scripts with slots) comes back when its connection is selected. |
 | `new_connection_dialog_creates_and_switches` | New Connection… with a name, host, port, database and user saves and selects it on a blank tab, parking `first`'s script; Recent ▸ `first` brings the script back. |
 | `new_connection_dialog_builds_url_from_fields` | Every field reaches the saved URL: the password percent-encoded (`s%40cret`), the schema as `options=-c search_path=app`. |
 | `copy_connection_dialog_adds_entry` | Copy Connection… on `first` seeds the dialog with its fields; changing only the database saves a new entry `first (copy)` beside `first` and switches to it. |
@@ -438,6 +440,7 @@ on with Session ▸ Toggle Autocommit, and the change is confirmed through
 | `manual_commit_needs_commit` | With autocommit off, the run leaves the row in an open transaction, invisible; Session ▸ Commit makes it visible and ends the transaction. |
 | `manual_rollback_discards` | With autocommit off, Session ▸ Rollback ends the transaction and the row never lands. |
 | `autocommit_on_commits_open_transaction` | With autocommit off and a run left open, turning autocommit back on commits it. |
+| `open_transaction_survives_connection_switch` | With autocommit off and a run left open, Recent ▸ `elsewhere` parks the tab with its session — the transaction stays open — and Session ▸ Commit after switching back commits the row. |
 
 ## Database-backed scenarios
 

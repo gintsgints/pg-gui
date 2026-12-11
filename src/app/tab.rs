@@ -1,7 +1,7 @@
 //! Editor tabs: the per-tab state (buffer, file, session, last output) and
 //! the lifecycle that builds, activates, closes and tracks them.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
@@ -90,6 +90,11 @@ pub(super) struct EditorTab {
     pub(super) progress: Option<RunProgress>,
     /// Cancels the in-flight query; set while `running`, taken by Cancel.
     pub(super) cancel: Option<postgres::CancelToken>,
+    /// Bumped when `session` is torn down because the connection it was
+    /// opened on changed under the tab (its saved connection was re-pointed).
+    /// Work in flight captures it at the start; a mismatch when it returns
+    /// means the session belongs to the old server and is dropped.
+    pub(super) epoch: u64,
     /// This tab's last query output, mirrored into the shared results table
     /// while the tab is active and restored when it is reactivated. Its
     /// messages go to the connection's log instead, tagged with its id.
@@ -172,22 +177,18 @@ impl TabResult {
     }
 }
 
-/// The query output parked with an inactive connection: what its tabs had
-/// last produced, put back when that connection is selected again.
+/// The tabs of a connection other than the active one, parked whole while
+/// another connection is selected (`docs/workspaces/DESIGN.md`). The tabs are
+/// the live ones — editors, sessions, output — so a run keeps going and an
+/// open transaction stays open while its connection is out of sight; work
+/// finishing meanwhile reports into the tab and this log.
 ///
-/// It is deliberately runtime-only. The parked *scripts* are persisted (in
-/// `config.parked_tabs`, the only copy of an untitled tab's text), but rows,
-/// logs and plans are output, not user input, and are not worth carrying
-/// across a restart.
-#[derive(Default)]
-pub(super) struct ParkedResults {
-    /// Output of the parked untitled tabs, with the id each had, positionally
-    /// aligned with that connection's `config::ParkedTab` list. A restored tab
-    /// gets a fresh id, so the old one is what re-tags its log lines.
-    pub(super) untitled: Vec<(u64, TabResult)>,
-    /// Output of the tabs that stayed open across the switch, keyed by file.
-    pub(super) files: HashMap<PathBuf, TabResult>,
-    /// The connection's message log.
+/// The scripts are mirrored in `config.parked_tabs` under the same key,
+/// index-aligned with `tabs`, which is what survives a restart.
+pub(super) struct Workspace {
+    pub(super) tabs: Vec<EditorTab>,
+    pub(super) active_tab: usize,
+    /// The connection's message log (see `PgGuiApp::conn_log`).
     pub(super) log: VecDeque<LogLine>,
 }
 
@@ -306,6 +307,7 @@ impl PgGuiApp {
             running: false,
             progress: None,
             cancel: None,
+            epoch: 0,
             result: TabResult::default(),
         }
     }
@@ -345,14 +347,35 @@ impl PgGuiApp {
         self.tabs.iter().position(|tab| tab.id == id)
     }
 
+    /// The tab with `id` wherever it is: on the tab bar, or parked with
+    /// another connection while work it started is still in flight.
+    pub(super) fn tab_by_id_mut(&mut self, id: u64) -> Option<&mut EditorTab> {
+        if let Some(ix) = self.tab_index_by_id(id) {
+            return self.tabs.get_mut(ix);
+        }
+        self.workspaces
+            .values_mut()
+            .flat_map(|workspace| workspace.tabs.iter_mut())
+            .find(|tab| tab.id == id)
+    }
+
+    /// The connection key a parked tab belongs to; `None` for a tab on the
+    /// tab bar or one that was closed.
+    pub(super) fn parked_key_of(&self, id: u64) -> Option<&str> {
+        self.workspaces
+            .iter()
+            .find(|(_, workspace)| workspace.tabs.iter().any(|tab| tab.id == id))
+            .map(|(key, _)| key.as_str())
+    }
+
     /// Set a tab's in-flight flag by id (no-op if the tab was closed).
     /// Clearing it also stops that tab's clock; starting it is left to
     /// [`Self::start_progress_by_id`], which needs to say what is running.
     pub(super) fn set_tab_running(&mut self, tab_id: u64, running: bool) {
-        if let Some(ix) = self.tab_index_by_id(tab_id) {
-            self.tabs[ix].running = running;
+        if let Some(tab) = self.tab_by_id_mut(tab_id) {
+            tab.running = running;
             if !running {
-                self.tabs[ix].progress = None;
+                tab.progress = None;
             }
         }
     }
@@ -383,15 +406,14 @@ impl PgGuiApp {
         }
     }
 
-    /// Stop a tab's clock, leaving `running` to its own owner.
-    pub(super) fn clear_progress(&mut self, ix: usize) {
-        self.tabs[ix].progress = None;
-    }
-
     /// Whether any tab still has work in flight; the tick loop runs only
     /// while this holds.
     fn any_progress(&self) -> bool {
-        self.tabs.iter().any(|tab| tab.progress.is_some())
+        // Parked tabs count: the clock has to be alive when one comes back.
+        self.tabs
+            .iter()
+            .chain(self.workspaces.values().flat_map(|w| w.tabs.iter()))
+            .any(|tab| tab.progress.is_some())
     }
 
     /// Repaint every [`PROGRESS_TICK`] while any tab has work in flight, so
@@ -820,7 +842,27 @@ impl PgGuiApp {
     }
 
     pub(super) fn has_unsaved_tabs(&self) -> bool {
-        self.tabs.iter().any(|tab| tab.dirty)
+        !self.unsaved_tab_labels().is_empty()
+    }
+
+    /// Labels of the tabs with unsaved edits, the active connection's first;
+    /// a parked one is named with its connection, since it is not on screen.
+    fn unsaved_tab_labels(&self) -> Vec<String> {
+        let mut labels: Vec<String> = (0..self.tabs.len())
+            .filter(|&ix| self.tabs[ix].dirty)
+            .map(|ix| self.tab_label(ix))
+            .collect();
+        for (key, workspace) in &self.workspaces {
+            for tab in workspace.tabs.iter().filter(|tab| tab.dirty) {
+                let name = tab
+                    .path
+                    .as_deref()
+                    .and_then(|path| path.file_name())
+                    .map_or_else(|| "untitled".into(), |n| n.to_string_lossy());
+                labels.push(format!("{name} (on {})", self.key_label(key)));
+            }
+        }
+        labels
     }
 
     /// Ask for confirmation before quitting with unsaved edits. The
@@ -831,10 +873,7 @@ impl PgGuiApp {
         if window.has_active_dialog(cx) {
             return;
         }
-        let dirty: Vec<String> = (0..self.tabs.len())
-            .filter(|&ix| self.tabs[ix].dirty)
-            .map(|ix| self.tab_label(ix))
-            .collect();
+        let dirty = self.unsaved_tab_labels();
         let message = if let [name] = dirty.as_slice() {
             format!("“{name}” has unsaved changes. Quit anyway?")
         } else {

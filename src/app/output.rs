@@ -2,7 +2,7 @@
 //! result sets, paging, selecting and copying cells/rows, and exporting to
 //! CSV or INSERTs.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
 use gpui::{AppContext as _, ClipboardItem, Context, SharedString, Window};
 use gpui_component::table::{TableDelegate as _, TableSelection};
@@ -25,27 +25,30 @@ fn push_capped(log: &mut VecDeque<LogLine>, line: LogLine) {
     log.push_back(line);
 }
 
-/// Re-tag the lines of tabs that came back from a park under a fresh id.
-/// Lines of a tab missing from `ids` keep theirs, which no open tab has, so
-/// the caller prunes them.
-pub(in crate::app) fn retag_log(log: &mut VecDeque<LogLine>, ids: &HashMap<u64, u64>) {
-    for line in log {
-        if let Some(&id) = ids.get(&line.tab) {
-            line.tab = id;
-        }
-    }
-}
-
 impl PgGuiApp {
     /// Append a line to the connection's log on behalf of tab `tab_id`.
-    /// A line for a tab that is no longer open is dropped: the Log view only
-    /// ever shows the active tab's lines, so nothing could show it, and a
-    /// cancelled run can still report after its tab closed. Follows the
-    /// bottom when the view is there and the line is the active tab's, so a
-    /// long script's log stays live without yanking a user who scrolled up
-    /// back down.
+    /// A line for a tab parked with another connection goes to that
+    /// connection's log, to be read when it is selected again. A line for a
+    /// tab that is no longer open is dropped: the Log view only ever shows
+    /// the active tab's lines, so nothing could show it, and a cancelled run
+    /// can still report after its tab closed. Follows the bottom when the
+    /// view is there and the line is the active tab's, so a long script's log
+    /// stays live without yanking a user who scrolled up back down.
     pub(in crate::app) fn push_log(&mut self, tab_id: u64, text: impl Into<SharedString>) {
         if self.tab_index_by_id(tab_id).is_none() {
+            if let Some(workspace) = self
+                .workspaces
+                .values_mut()
+                .find(|workspace| workspace.tabs.iter().any(|tab| tab.id == tab_id))
+            {
+                push_capped(
+                    &mut workspace.log,
+                    LogLine {
+                        tab: tab_id,
+                        text: text.into(),
+                    },
+                );
+            }
             return;
         }
         let follow = self.log_shows(tab_id) && self.log_at_bottom();
@@ -306,9 +309,9 @@ impl PgGuiApp {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::VecDeque;
 
-    use super::{LOG_CAP, push_capped, retag_log};
+    use super::{LOG_CAP, push_capped};
     use crate::app::LogLine;
 
     fn line(tab: u64, text: &str) -> LogLine {
@@ -330,13 +333,5 @@ mod tests {
             log.back().map(|l| l.text.to_string()),
             Some(LOG_CAP.to_string())
         );
-    }
-
-    #[test]
-    fn retag_moves_restored_tabs_lines_only() {
-        let mut log = VecDeque::from([line(1, "a"), line(2, "b"), line(3, "c")]);
-        retag_log(&mut log, &HashMap::from([(1, 10), (3, 30)]));
-        let tabs: Vec<u64> = log.iter().map(|l| l.tab).collect();
-        assert_eq!(tabs, [10, 2, 30]);
     }
 }

@@ -1,16 +1,16 @@
 //! Connections: creating one through the New Connection dialog and switching
 //! between saved ones from the Connection ▸ Recent menu.
 //!
-//! Untitled tabs belong to the connection, not to the window: switching away
-//! parks them (in config.json's `parked_tabs`, under the outgoing
-//! connection's name) and switching back brings them home, while a tab
-//! backed by a file stays open throughout. No database needed — both
-//! connections point at a port nothing listens on, which is all a switch
-//! needs.
+//! Every tab belongs to the connection it was opened under, untitled and
+//! file-backed alike: switching away parks the whole tab bar (in
+//! config.json's `parked_tabs`, under the outgoing connection's name) and
+//! switching back brings it home with the same tab selected. No database
+//! needed — both connections point at a port nothing listens on, which is
+//! all a switch needs.
 
 use serde_json::Value;
 
-use crate::harness::{App, Field, Key, Mod};
+use crate::harness::{App, Field, Key};
 
 const FIRST_URL: &str = "postgres://e2e@127.0.0.1:1/first";
 const SECOND_URL: &str = "postgres://e2e@127.0.0.1:1/second";
@@ -24,9 +24,9 @@ fn scripts(config: &Value) -> Vec<&str> {
         .unwrap_or_default()
 }
 
-/// The scripts parked under the connection named `name`, in slot order.
+/// The scripts parked under the connection named `name`, in tab order.
 fn parked(config: &Value, name: &str) -> Vec<String> {
-    config["parked_tabs"][name]
+    config["parked_tabs"][name]["tabs"]
         .as_array()
         .map(|tabs| {
             tabs.iter()
@@ -45,7 +45,7 @@ fn recent_names(config: &Value) -> Vec<&str> {
 }
 
 #[test]
-fn recent_menu_switches_untitled_tabs() {
+fn recent_menu_switches_tabs() {
     let mut kept = String::new();
     let mut app = App::launch_prepared(|dir, seed| {
         let file = dir.join("kept.sql");
@@ -65,34 +65,39 @@ fn recent_menu_switches_untitled_tabs() {
             { "script": FIRST_SCRIPT, "file": null },
             { "script": "select 'kept';\n", "file": kept },
         ]);
-        seed["active_tab"] = Value::from(0);
+        seed["active_tab"] = Value::from(1);
     });
 
-    // Away from first: its untitled tab is parked under its name, the file
-    // tab stays.
+    // Away from first: both its tabs, the file one included, are parked
+    // under its name, and second starts on a blank tab.
     app.click_submenu("Connection", "Recent", "second");
-    app.wait_for_config("the untitled tab parked under first", |c| {
+    app.wait_for_config("first's tabs parked", |c| {
         c["connection_string"] == SECOND_URL
-            && scripts(c) == ["select 'kept';\n"]
-            && parked(c, "first") == [FIRST_SCRIPT]
+            && scripts(c) == [""]
+            && parked(c, "first") == [FIRST_SCRIPT, "select 'kept';\n"]
     });
+    assert_eq!(
+        app.config()["parked_tabs"]["first"]["tabs"][1]["file"],
+        kept.as_str(),
+        "the file tab is parked with its file"
+    );
 
-    // An untitled tab of second's own.
-    app.send_keys(&[Mod::Cmd], 't');
-    app.wait_for_config("a new tab on second", |c| scripts(c).len() == 2);
+    // Second's own script, typed into its blank tab.
     app.type_text("select 2 as on_second;");
     app.press(&[], Key::Escape);
     app.wait_for_config("the typed text on second", |c| {
-        scripts(c) == ["select 'kept';\n", "select 2 as on_second;"]
+        scripts(c) == ["select 2 as on_second;"]
     });
 
-    // Back to first: its tab returns to the slot it left, second's is parked.
+    // Back to first: its tabs return in order with the file tab selected,
+    // and second's is parked.
     app.click_submenu("Connection", "Recent", "first");
-    let config = app.wait_for_config("first's tab restored", |c| {
+    let config = app.wait_for_config("first's tabs restored", |c| {
         c["connection_string"] == FIRST_URL
             && scripts(c) == [FIRST_SCRIPT, "select 'kept';\n"]
             && parked(c, "second") == ["select 2 as on_second;"]
     });
+    assert_eq!(config["active_tab"], 1, "the selected tab comes back");
     assert!(
         config["parked_tabs"].get("first").is_none(),
         "the active connection holds no park: {}",
@@ -103,8 +108,35 @@ fn recent_menu_switches_untitled_tabs() {
     app.click_submenu("Connection", "Recent", "second");
     app.wait_for_config("second's tab restored", |c| {
         c["connection_string"] == SECOND_URL
-            && scripts(c) == ["select 'kept';\n", "select 2 as on_second;"]
-            && parked(c, "first") == [FIRST_SCRIPT]
+            && scripts(c) == ["select 2 as on_second;"]
+            && parked(c, "first") == [FIRST_SCRIPT, "select 'kept';\n"]
+    });
+
+    app.quit();
+}
+
+/// A park written before whole tab bars were parked — config.json's old
+/// list of untitled scripts — still comes back when its connection is
+/// selected.
+#[test]
+fn legacy_park_is_restored() {
+    let mut app = App::launch_prepared(|_, seed| {
+        seed["connection_string"] = Value::from(SECOND_URL);
+        seed["recent_connections"] = serde_json::json!([
+            { "name": "second", "url": SECOND_URL },
+            { "name": "first", "url": FIRST_URL },
+        ]);
+        seed["tabs"] = serde_json::json!([{ "script": "select 2;", "file": null }]);
+        seed["parked_tabs"] = serde_json::json!({
+            "first": [{ "script": FIRST_SCRIPT, "index": 0 }],
+        });
+    });
+
+    app.click_submenu("Connection", "Recent", "first");
+    app.wait_for_config("first's legacy park restored", |c| {
+        c["connection_string"] == FIRST_URL
+            && scripts(c) == [FIRST_SCRIPT]
+            && parked(c, "second") == ["select 2;"]
     });
 
     app.quit();

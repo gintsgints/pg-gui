@@ -38,7 +38,8 @@ A small desktop app for editing and executing PostgreSQL scripts, built with
 - **[PL/pgSQL step debugging](docs/features/debugging.md)** — `cmd-shift-d`,
   breakpoints, variables and call stack via pldebugger
 - **[Connection manager](docs/features/connections.md)** — named connections,
-  inline Test Connection, tabs and output parked per connection
+  inline Test Connection, tabs parked per connection with their
+  sessions, so runs and transactions survive a switch
 - **[Opening and saving scripts](docs/features/files.md)** — native dialogs,
   one tab per file, dirty and changed-on-disk prompts
 - **[Palette](docs/features/palette.md)** — `cmd-p` finds a file in the

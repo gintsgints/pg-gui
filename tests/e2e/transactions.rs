@@ -108,3 +108,46 @@ fn autocommit_on_commits_open_transaction() {
 
     app.quit();
 }
+
+/// Switching to another connection parks the tab with its session rather
+/// than dropping it: the transaction stays open while the tab is away, and
+/// Commit on return commits it.
+#[test]
+fn open_transaction_survives_connection_switch() {
+    let Some(mut schema) =
+        Schema::create("transactions::open_transaction_survives_connection_switch")
+    else {
+        return;
+    };
+    schema.execute("create table {schema}.t (n int)");
+    let script = format!("insert into {}.t values (1);", schema.name());
+    let mut seed = harness::database_seed(schema.url(), &script);
+    seed["recent_connections"]
+        .as_array_mut()
+        .expect("seeded recent connections")
+        .push(serde_json::json!({ "name": "elsewhere", "url": "postgres://e2e@127.0.0.1:1/e2e" }));
+    let mut app = App::launch_with(&seed);
+    autocommit_off(&mut app);
+    run_uncommitted(&mut app, &mut schema);
+
+    app.click_submenu("Connection", "Recent", "elsewhere");
+    app.wait_for_config("the tab parked under e2e", |c| {
+        c["parked_tabs"]["e2e"]["tabs"][0]["script"] == script.as_str()
+    });
+    assert_eq!(
+        schema.open_transactions(),
+        1,
+        "the parked tab's transaction stays open"
+    );
+
+    app.click_submenu("Connection", "Recent", "e2e");
+    app.wait_for_config("back on e2e", |c| {
+        c["connection_string"] == schema.url() && c["parked_tabs"].get("e2e").is_none()
+    });
+    app.click_menu("Session", "Commit");
+    app.wait_for("the committed row", harness::DB_TIMEOUT, |_| {
+        schema.row_count("t") == 1 && schema.open_transactions() == 0
+    });
+
+    app.quit();
+}

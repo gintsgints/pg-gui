@@ -46,7 +46,7 @@ mod ui;
 mod view;
 
 use connection::ConnectionItem;
-use tab::{EditorTab, LogLine, ParkedResults};
+use tab::{EditorTab, LogLine, Workspace};
 
 fn default_conn() -> String {
     let user = std::env::var("USER").unwrap_or_else(|_| "postgres".to_string());
@@ -385,7 +385,7 @@ pub struct PgGuiApp {
     /// The active connection's message log: every open tab's run headers,
     /// per-statement lines and notices, each tagged with its tab; the Log
     /// view shows the active tab's. It sits on the connection rather than on
-    /// the tabs so switching connection can park it in `parked_results`
+    /// the tabs so switching connection can park it in its `Workspace`
     /// whole. A closed tab's lines are dropped with it. Capped at
     /// [`output::LOG_CAP`] lines.
     conn_log: VecDeque<LogLine>,
@@ -467,14 +467,11 @@ pub struct PgGuiApp {
     ai_running: bool,
     /// Next id handed to a new tab; only ever increments (see [`EditorTab::id`]).
     next_tab_id: u64,
-    /// Bumped whenever the active connection changes, so a query that was in
-    /// flight against the previous server is discarded (its session not
-    /// stored back) when it finally returns.
-    db_epoch: u64,
-    /// Query output belonging to connections other than the active one,
-    /// keyed by [`config::connection_key`] like `config.parked_tabs`, where
-    /// the scripts of the same parked tabs live.
-    parked_results: HashMap<String, ParkedResults>,
+    /// The tabs of connections other than the active one, keyed by
+    /// [`config::connection_key`] like `config.parked_tabs`, which mirrors
+    /// their scripts. Only connections visited during this run are here; one
+    /// parked by an earlier run is rebuilt from `config.parked_tabs` alone.
+    workspaces: HashMap<String, Workspace>,
     config: config::Config,
     /// Mtime of the config file after our last read or write; a different
     /// mtime on disk means it was edited externally and should be reloaded.
@@ -568,23 +565,16 @@ impl PgGuiApp {
                     .parked_tabs
                     .entry(conn.name.clone())
                     .or_default()
-                    .extend(parked);
+                    .tabs
+                    .extend(parked.tabs);
             }
         }
 
         // The active connection never keeps a park — selecting it empties one
         // — so an entry left under it was stranded by a crash or a hand edit.
         // Fold it back in rather than leave those scripts unreachable.
-        for parked in config.parked_tabs.remove(&active).unwrap_or_default() {
-            let ix = parked.index.min(config.tabs.len());
-            config.tabs.insert(
-                ix,
-                config::ScriptTab {
-                    script: parked.script,
-                    file: None,
-                    disk_time: None,
-                },
-            );
+        if let Some(parked) = config.parked_tabs.remove(&active) {
+            config.tabs.extend(parked.tabs);
         }
         if config.tabs.is_empty() {
             config.tabs.push(config::ScriptTab::default());
@@ -700,8 +690,7 @@ impl PgGuiApp {
             ticking: false,
             ai_running: false,
             next_tab_id,
-            db_epoch: 0,
-            parked_results: HashMap::new(),
+            workspaces: HashMap::new(),
             config,
             config_disk_time: config::modified_time(),
             base_font_size: cx.theme().font_size,
@@ -1297,7 +1286,16 @@ impl PgGuiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let old = std::mem::replace(&mut self.config, new);
+        let mut old = std::mem::replace(&mut self.config, new);
+        // A connection parked during this run is parked live, in
+        // `workspaces`, and its config entry has to stay index-aligned with
+        // those tabs; what the file says about it is not taken.
+        for key in self.workspaces.keys() {
+            match old.parked_tabs.remove(key) {
+                Some(parked) => self.config.parked_tabs.insert(key.clone(), parked),
+                None => self.config.parked_tabs.remove(key),
+            };
+        }
 
         if self.config.tabs != old.tabs || self.config.active_tab != old.active_tab {
             self.rebuild_tabs(window, cx);
@@ -1312,7 +1310,10 @@ impl PgGuiApp {
             // An edited url that still belongs to the same saved connection
             // keeps that connection's tabs — only a different connection
             // swaps them.
-            if key != previous {
+            if key == previous {
+                // Same tabs, but their sessions point at the old url.
+                self.drop_sessions(0..self.tabs.len(), window, cx);
+            } else {
                 self.swap_connection_tabs(&previous, &key, window, cx);
             }
             self.refresh_menus(cx);

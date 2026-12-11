@@ -44,17 +44,62 @@ impl PartialEq for ScriptTab {
 
 impl Eq for ScriptTab {}
 
-/// An untitled tab parked while the connection it was opened under is not
-/// the active one. Only untitled tabs are parked: a tab backed by a file
-/// belongs to the window, not to the database it was last run against.
-#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ParkedTab {
+/// The tabs of a connection other than the active one, put back when it is
+/// selected again (`docs/workspaces/DESIGN.md`). Every tab belongs to the
+/// connection it was opened under, untitled and file-backed alike, so this
+/// is a whole tab bar: the scripts (unsaved edits included) in tab order and
+/// the one that was selected.
+#[derive(Clone, Default, Serialize, PartialEq, Eq)]
+pub struct ParkedWorkspace {
+    pub tabs: Vec<ScriptTab>,
+    pub active_tab: usize,
+}
+
+/// What `parked_tabs` held before whole workspaces were parked: the untitled
+/// tabs alone, each with the tab-bar slot it was taken from.
+#[derive(Deserialize)]
+struct LegacyParkedTab {
     #[serde(default)]
-    pub script: String,
-    /// The tab-bar slot it was taken from, so selecting that connection
-    /// again puts it back where it was rather than at the end.
+    script: String,
     #[serde(default)]
-    pub index: usize,
+    index: usize,
+}
+
+impl<'de> Deserialize<'de> for ParkedWorkspace {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Current {
+            #[serde(default)]
+            tabs: Vec<ScriptTab>,
+            #[serde(default)]
+            active_tab: usize,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Current(Current),
+            Legacy(Vec<LegacyParkedTab>),
+        }
+        Ok(match Repr::deserialize(deserializer)? {
+            Repr::Current(Current { tabs, active_tab }) => Self { tabs, active_tab },
+            // The legacy list is in slot order; the slots themselves only
+            // made sense among the file tabs that used to stay behind.
+            Repr::Legacy(mut tabs) => {
+                tabs.sort_by_key(|tab| tab.index);
+                Self {
+                    tabs: tabs
+                        .into_iter()
+                        .map(|tab| ScriptTab {
+                            script: tab.script,
+                            file: None,
+                            disk_time: None,
+                        })
+                        .collect(),
+                    active_tab: 0,
+                }
+            }
+        })
+    }
 }
 
 /// A remembered connection: an optional user-given name and the connection
@@ -142,14 +187,13 @@ pub struct Config {
     /// Index of the selected tab.
     #[serde(default)]
     pub active_tab: usize,
-    /// Untitled tabs belonging to connections other than the active one,
-    /// keyed by [`connection_key`] — the connection's name, or its url when
-    /// unnamed — so re-pointing or renaming a saved connection doesn't
-    /// strand them. The active connection's untitled tabs sit in `tabs` with
-    /// everything else; they move here when the connection changes and come
-    /// back when it is selected again.
+    /// The tabs of connections other than the active one, keyed by
+    /// [`connection_key`] — the connection's name, or its url when unnamed —
+    /// so re-pointing or renaming a saved connection doesn't strand them.
+    /// The active connection's tabs sit in `tabs`; they move here when the
+    /// connection changes and come back when it is selected again.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub parked_tabs: BTreeMap<String, Vec<ParkedTab>>,
+    pub parked_tabs: BTreeMap<String, ParkedWorkspace>,
     /// Parameter values remembered from the Run with Parameters dialog, by
     /// scope (`file:<path>` for a file-backed tab, `untitled:<connection
     /// key>` for untitled ones) and then by [`params::memory_key`]. Capped
@@ -559,16 +603,43 @@ mod tests {
         let mut config = Config::default();
         config.parked_tabs.insert(
             "Prod".to_string(),
-            vec![ParkedTab {
-                script: "select 1;".to_string(),
-                index: 2,
-            }],
+            ParkedWorkspace {
+                tabs: vec![
+                    ScriptTab {
+                        script: "select 1;".to_string(),
+                        file: None,
+                        disk_time: None,
+                    },
+                    ScriptTab {
+                        script: "select 2;".to_string(),
+                        file: Some(PathBuf::from("/tmp/two.sql")),
+                        disk_time: None,
+                    },
+                ],
+                active_tab: 1,
+            },
         );
         let back: Config = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
-        let parked = &back.parked_tabs["Prod"];
-        assert_eq!(parked.len(), 1);
-        assert_eq!(parked[0].script, "select 1;");
-        assert_eq!(parked[0].index, 2);
+        assert!(back.parked_tabs == config.parked_tabs);
+    }
+
+    /// A park written before whole workspaces were parked — a list of
+    /// untitled scripts with their slots — loads as untitled tabs in slot
+    /// order.
+    #[test]
+    fn legacy_parked_tabs_migrate() {
+        let config: Config = serde_json::from_str(
+            r#"{"parked_tabs": {"Prod": [
+                {"script": "select 2;", "index": 3},
+                {"script": "select 1;", "index": 0}
+            ]}}"#,
+        )
+        .unwrap();
+        let parked = &config.parked_tabs["Prod"];
+        let scripts: Vec<&str> = parked.tabs.iter().map(|t| t.script.as_str()).collect();
+        assert_eq!(scripts, ["select 1;", "select 2;"]);
+        assert!(parked.tabs.iter().all(|t| t.file.is_none()));
+        assert_eq!(parked.active_tab, 0);
     }
 
     #[test]

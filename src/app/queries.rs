@@ -22,6 +22,15 @@ use crate::{
     ToggleAutocommit, db, params, plan, statement,
 };
 
+/// Where a finished run's tab is, as [`PgGuiApp::settle_session`] found it.
+#[derive(Clone, Copy)]
+enum Settled {
+    /// On the tab bar, at this index.
+    Shown(usize),
+    /// Parked with a connection other than the active one.
+    Parked,
+}
+
 impl PgGuiApp {
     /// The SQL an action should operate on, with a scope label for status
     /// messages: the selected block when there is a selection, otherwise
@@ -81,7 +90,7 @@ impl PgGuiApp {
         let tab_id = self.tabs[ix].id;
         let autocommit = self.tabs[ix].autocommit;
         let limits = self.row_limits();
-        let epoch = self.db_epoch;
+        let epoch = self.tabs[ix].epoch;
         // Move the tab's live session into the worker (opened lazily below on
         // the first Run). A single SELECT-style statement pages through a
         // server-side cursor on that connection; scripts and DML run directly.
@@ -122,12 +131,8 @@ impl PgGuiApp {
             };
             // Publish the cancel token so Cancel can abort the query below.
             let token = session.cancel_token();
-            this.update(cx, |this, _| {
-                if let Some(ix) = this.tab_index_by_id(tab_id) {
-                    this.tabs[ix].cancel = Some(token);
-                }
-            })
-            .ok();
+            this.update(cx, |this, _| this.publish_cancel(tab_id, epoch, token))
+                .ok();
 
             // The run pushes a log line (and a result set) per statement as
             // it goes; apply them here while the block keeps running, then
@@ -209,7 +214,7 @@ impl PgGuiApp {
         let conn = self.config.connection_string.clone();
         let tab_id = self.tabs[ix].id;
         let autocommit = self.tabs[ix].autocommit;
-        let epoch = self.db_epoch;
+        let epoch = self.tabs[ix].epoch;
         let session = self.tabs[ix].session.take();
         let verb = if analyze {
             "Explaining (analyze)"
@@ -247,12 +252,8 @@ impl PgGuiApp {
             // `EXPLAIN (ANALYZE)` runs the statement for real, so it is as
             // cancellable as a Run.
             let token = session.cancel_token();
-            this.update(cx, |this, _| {
-                if let Some(ix) = this.tab_index_by_id(tab_id) {
-                    this.tabs[ix].cancel = Some(token);
-                }
-            })
-            .ok();
+            this.update(cx, |this, _| this.publish_cancel(tab_id, epoch, token))
+                .ok();
 
             let (session, result) = cx
                 .background_spawn(async move {
@@ -292,14 +293,14 @@ impl PgGuiApp {
         // `EXPLAIN (ANALYZE)` really runs the statement, so it raises whatever
         // notices the statement does; they belong in the log like a Run's,
         // whether or not the tab is still there to show the plan. A superseded
-        // run's notices describe the previous server, whose log is parked.
+        // run's notices describe the previous server.
         let mut session = session;
-        if epoch == self.db_epoch {
+        if self.is_current(tab_id, epoch) {
             for notice in session.take_notices() {
                 self.push_log(tab_id, notice);
             }
         }
-        let Some(ix) = self.settle_session(tab_id, epoch, session) else {
+        let Some(settled) = self.settle_session(tab_id, epoch, session) else {
             return;
         };
 
@@ -308,6 +309,10 @@ impl PgGuiApp {
             Ok(plan) => plan,
             Err(err) => {
                 self.push_log(tab_id, format!("EXPLAIN: {err}"));
+                let Settled::Shown(ix) = settled else {
+                    self.note_background(tab_id, "could not read the plan", cx);
+                    return;
+                };
                 self.bottom_view = BottomView::Log;
                 self.show_tab_result(ix, cx);
                 self.set_status("Could not read the plan — see the log", cx);
@@ -325,10 +330,16 @@ impl PgGuiApp {
             plan.nodes, plan.depth, plan.summary,
         );
         self.push_log(tab_id, status.clone());
-        self.tabs[ix].result.plan = Some(plan);
-        // A new plan starts unzoomed; the old focus is a path into a tree that
-        // no longer exists.
-        self.tabs[ix].result.plan_focus = None;
+        if let Some(tab) = self.tab_by_id_mut(tab_id) {
+            tab.result.plan = Some(plan);
+            // A new plan starts unzoomed; the old focus is a path into a tree
+            // that no longer exists.
+            tab.result.plan_focus = None;
+        }
+        let Settled::Shown(ix) = settled else {
+            self.note_background(tab_id, &status, cx);
+            return;
+        };
         self.bottom_view = BottomView::Plan;
         if !self.config.results_panel_visible {
             self.config.results_panel_visible = true;
@@ -563,7 +574,7 @@ impl PgGuiApp {
         let tab_id = self.tabs[ix].id;
         let autocommit = self.tabs[ix].autocommit;
         let limits = self.row_limits();
-        let epoch = self.db_epoch;
+        let epoch = self.tabs[ix].epoch;
         let session = self.tabs[ix].session.take();
         self.start_progress(ix, format!("{count} script(s)"), cx);
         self.log_run_header(ix, &format!("{count} script(s)"));
@@ -604,12 +615,8 @@ impl PgGuiApp {
                 }
             };
             let token = session.cancel_token();
-            this.update(cx, |this, _| {
-                if let Some(ix) = this.tab_index_by_id(tab_id) {
-                    this.tabs[ix].cancel = Some(token);
-                }
-            })
-            .ok();
+            this.update(cx, |this, _| this.publish_cancel(tab_id, epoch, token))
+                .ok();
 
             let (tx, mut events) = futures::channel::mpsc::unbounded();
             let running = cx.background_spawn(async move {
@@ -649,21 +656,65 @@ impl PgGuiApp {
     }
 
     /// Put a finished query's session back on its tab and clear the running
-    /// state. Returns the tab index to display the result on, or `None` when
-    /// the tab was closed, the connection changed underneath it, or the
-    /// connection died (session discarded so the next Run reconnects).
-    fn settle_session(&mut self, tab_id: u64, epoch: u64, session: db::Session) -> Option<usize> {
-        let ix = self.tab_index_by_id(tab_id)?;
-        self.tabs[ix].running = false;
-        self.clear_progress(ix);
-        self.tabs[ix].cancel = None;
-        if epoch != self.db_epoch || session.is_closed() {
-            self.tabs[ix].session = None;
-            self.tabs[ix].result.has_more = false;
+    /// state. Returns where the tab is — on the tab bar, or parked with its
+    /// connection — or `None` when the tab was closed, its connection was
+    /// re-pointed underneath it, or the connection died (session discarded
+    /// so the next Run reconnects).
+    fn settle_session(&mut self, tab_id: u64, epoch: u64, session: db::Session) -> Option<Settled> {
+        let shown = self.tab_index_by_id(tab_id);
+        let tab = self.tab_by_id_mut(tab_id)?;
+        // A re-pointed tab already cleared its running state, and may have
+        // started new work since; the old server's session just goes.
+        if epoch != tab.epoch {
             return None;
         }
-        self.tabs[ix].session = Some(session);
-        Some(ix)
+        tab.running = false;
+        tab.progress = None;
+        tab.cancel = None;
+        if session.is_closed() {
+            tab.session = None;
+            tab.result.has_more = false;
+            return None;
+        }
+        tab.session = Some(session);
+        Some(shown.map_or(Settled::Parked, Settled::Shown))
+    }
+
+    /// Whether work started on tab `tab_id` at `epoch` still belongs to it:
+    /// the tab is open (on the tab bar or parked) and its session was not
+    /// torn down since.
+    fn is_current(&self, tab_id: u64, epoch: u64) -> bool {
+        self.tab_index_by_id(tab_id)
+            .map(|ix| &self.tabs[ix])
+            .or_else(|| {
+                self.workspaces
+                    .values()
+                    .flat_map(|workspace| workspace.tabs.iter())
+                    .find(|tab| tab.id == tab_id)
+            })
+            .is_some_and(|tab| tab.epoch == epoch)
+    }
+
+    /// Hand a run's cancel token to its tab, wherever it is, so Cancel (or
+    /// closing the tab) can abort it.
+    fn publish_cancel(&mut self, tab_id: u64, epoch: u64, token: postgres::CancelToken) {
+        if let Some(tab) = self.tab_by_id_mut(tab_id).filter(|tab| tab.epoch == epoch) {
+            tab.cancel = Some(token);
+        }
+    }
+
+    /// Report work that finished on a tab parked with another connection:
+    /// a status line naming the connection, since it is not on screen. The
+    /// details are in that tab's log.
+    fn note_background(&mut self, tab_id: u64, what: &str, cx: &mut Context<Self>) {
+        let Some(key) = self.parked_key_of(tab_id).map(str::to_string) else {
+            return;
+        };
+        let summary = what.lines().next().unwrap_or_default();
+        self.set_status(
+            format!("{} (background): {summary}", self.key_label(&key)),
+            cx,
+        );
     }
 
     /// Apply one streamed run event: a log line for the connection's log, or
@@ -677,9 +728,11 @@ impl PgGuiApp {
         event: db::RunEvent,
         cx: &mut Context<Self>,
     ) {
-        if epoch != self.db_epoch {
+        if !self.is_current(tab_id, epoch) {
             return;
         }
+        // `ix` is set only for a tab on the tab bar; a parked one still
+        // collects its progress and result sets, just without the UI.
         let ix = self.tab_index_by_id(tab_id);
         let mut rows = false;
         let mut logged = false;
@@ -693,12 +746,18 @@ impl PgGuiApp {
             // Progress, not output: these move the status bar's indicator on
             // and stay out of the message log.
             db::RunEvent::Statement { n, total } => {
-                if let Some(progress) = ix.and_then(|ix| self.tabs[ix].progress.as_mut()) {
+                if let Some(progress) = self
+                    .tab_by_id_mut(tab_id)
+                    .and_then(|tab| tab.progress.as_mut())
+                {
                     progress.statement = Some((n, total));
                 }
             }
             db::RunEvent::File(label) => {
-                if let Some(progress) = ix.and_then(|ix| self.tabs[ix].progress.as_mut()) {
+                if let Some(progress) = self
+                    .tab_by_id_mut(tab_id)
+                    .and_then(|tab| tab.progress.as_mut())
+                {
                     progress.file = Some(SharedString::from(label));
                     // Each file numbers its statements from 1 again; drop the
                     // previous file's count until this one announces its first.
@@ -706,17 +765,17 @@ impl PgGuiApp {
                 }
             }
             db::RunEvent::Result(set) => {
-                let Some(ix) = ix else {
+                let Some(tab) = self.tab_by_id_mut(tab_id) else {
                     return;
                 };
                 rows = !set.rows.is_empty();
-                let result = &mut self.tabs[ix].result;
+                let result = &mut tab.result;
                 result.selected = result.results.len();
                 result.results.push(set);
             }
         }
         let Some(ix) = ix else {
-            cx.notify();
+            // Parked: nothing on screen to update.
             return;
         };
         // A log line leaves the table as it was; the Log view reads the
@@ -777,7 +836,7 @@ impl PgGuiApp {
         elapsed: std::time::Duration,
         cx: &mut Context<Self>,
     ) {
-        if epoch == self.db_epoch && self.tab_index_by_id(tab_id).is_none() {
+        if self.tab_index_by_id(tab_id).is_none() && self.parked_key_of(tab_id).is_none() {
             // Its tab was closed and the run finished before the cancel
             // reached it; the session and the log go with the tab.
             if run.schema_changed {
@@ -789,7 +848,7 @@ impl PgGuiApp {
             );
             return;
         }
-        let Some(ix) = self.settle_session(tab_id, epoch, session) else {
+        let Some(settled) = self.settle_session(tab_id, epoch, session) else {
             return;
         };
         let db::RunResult {
@@ -797,10 +856,22 @@ impl PgGuiApp {
             more,
             schema_changed,
         } = *run;
+        if let Some(tab) = self.tab_by_id_mut(tab_id) {
+            tab.result.has_more = more;
+        }
+        let Settled::Shown(ix) = settled else {
+            // The language server follows the active connection only, and
+            // reloads its schema when this one is selected again.
+            self.note_background(
+                tab_id,
+                &format!("{scope} finished in {elapsed:.0?}, {statements} statement(s)"),
+                cx,
+            );
+            return;
+        };
         if schema_changed {
             self.invalidate_lsp_schema();
         }
-        self.tabs[ix].result.has_more = more;
         let result = &self.tabs[ix].result;
         let row_count = result.selected().map_or(0, |set| set.rows.len());
         // A capped set says how far short of the server's count it stops, so
@@ -839,28 +910,36 @@ impl PgGuiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if epoch != self.db_epoch {
-            // Superseded by a connection switch, which already reset the
-            // tab: the error is about a server the window has left, so it
-            // stays out of this connection's log.
-            self.show_query_error(err, window, cx);
+        let summary = err.lines().next().unwrap_or_default();
+        let shown = self.tab_index_by_id(tab_id);
+        if shown.is_none() && self.parked_key_of(tab_id).is_none() {
+            // Its tab was closed mid-run, which cancels it; a dialog over a
+            // tab that is no longer there would only puzzle.
+            self.set_status(format!("Error after its tab was closed: {summary}"), cx);
+            return;
+        }
+        if !self.is_current(tab_id, epoch) {
+            // Its connection was re-pointed underneath it, which already
+            // reset the tab: the error is about a server the tab has left.
+            self.set_status(format!("Error from the previous server: {summary}"), cx);
             return;
         }
         // The statements that did run were logged as they went; the error
         // closes the log off. Their result sets stay on the selector.
         self.push_log(tab_id, err.to_string());
-        let Some(ix) = self.tab_index_by_id(tab_id) else {
-            // Its tab was closed mid-run, which cancels it; a dialog over a
-            // tab that is no longer there would only puzzle.
-            let summary = err.lines().next().unwrap_or_default();
-            self.set_status(format!("Error after its tab was closed: {summary}"), cx);
+        if let Some(tab) = self.tab_by_id_mut(tab_id) {
+            tab.running = false;
+            tab.progress = None;
+            tab.cancel = None;
+            tab.session = session.filter(|s| !s.is_closed());
+            tab.result.has_more = false;
+        }
+        let Some(ix) = shown else {
+            // Parked: no dialog over a connection the error has nothing to do
+            // with; the full error waits in the tab's log.
+            self.note_background(tab_id, &format!("error: {summary}"), cx);
             return;
         };
-        self.tabs[ix].running = false;
-        self.clear_progress(ix);
-        self.tabs[ix].cancel = None;
-        self.tabs[ix].session = session.filter(|s| !s.is_closed());
-        self.tabs[ix].result.has_more = false;
         if ix == self.active_tab {
             // Switch to the log so the error line the run just appended is
             // visible instead of hiding behind the table.
@@ -958,7 +1037,7 @@ impl PgGuiApp {
             return;
         };
         let tab_id = tab.id;
-        let epoch = self.db_epoch;
+        let epoch = tab.epoch;
         let batch_size = self.config.fetch_size.max(1);
         self.start_progress(ix, "more rows", cx);
         self.set_status("Fetching more rows…", cx);
@@ -978,14 +1057,17 @@ impl PgGuiApp {
 
             this.update_in(cx, |this, window, cx| match result {
                 Ok((rows, more)) => {
-                    let Some(ix) = this.settle_session(tab_id, epoch, session) else {
+                    let Some(settled) = this.settle_session(tab_id, epoch, session) else {
                         return;
                     };
                     for notice in notices {
                         this.push_log(tab_id, notice);
                     }
                     let fetched = rows.len();
-                    let result = &mut this.tabs[ix].result;
+                    let Some(tab) = this.tab_by_id_mut(tab_id) else {
+                        return;
+                    };
+                    let result = &mut tab.result;
                     // Only a lone statement pages, so the cursor's rows
                     // belong to the one result set the run produced.
                     let total = match result.results.last_mut() {
@@ -996,6 +1078,9 @@ impl PgGuiApp {
                         None => 0,
                     };
                     result.has_more = more;
+                    let Settled::Shown(ix) = settled else {
+                        return;
+                    };
                     if ix == this.active_tab {
                         this.results.update(cx, |table, cx| {
                             table.delegate_mut().append_rows(rows, cx);
@@ -1080,7 +1165,7 @@ impl PgGuiApp {
             return;
         };
         let tab_id = tab.id;
-        let epoch = self.db_epoch;
+        let epoch = tab.epoch;
         let verb = if commit { "Commit" } else { "Rollback" };
         self.start_progress(ix, verb, cx);
         self.set_status(
@@ -1110,9 +1195,11 @@ impl PgGuiApp {
                     if schema_changed {
                         this.invalidate_lsp_schema();
                     }
-                    if let Some(ix) = this.settle_session(tab_id, epoch, session) {
+                    if this.settle_session(tab_id, epoch, session).is_some()
+                        && let Some(tab) = this.tab_by_id_mut(tab_id)
+                    {
                         // Ending the transaction closed any cursor with it.
-                        this.tabs[ix].result.has_more = false;
+                        tab.result.has_more = false;
                     }
                     this.set_status(if commit { "Committed" } else { "Rolled back" }, cx);
                     cx.notify();
