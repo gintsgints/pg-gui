@@ -447,19 +447,25 @@ fn closing_running_tab_stops_run() {
     };
     // A saved file tab, so closing it raises only the still-running prompt,
     // not the unsaved-changes one. The table comes after the sleep, i.e.
-    // after the tab is gone: it can only appear if the run went on.
+    // after the tab is gone: it can only appear if the run went on. The
+    // sleep names the schema so `Schema::backends` sees it, and outlasts
+    // every wait below, so a cancel that never lands cannot pass for one.
     let script = format!(
-        "select pg_sleep(3);\ncreate table {}.after_close (id int);\n",
-        schema.name()
+        "select pg_sleep(30) as \"{name}\";\ncreate table {name}.after_close (id int);\n",
+        name = schema.name()
     );
+    // The remaining tab runs a statement without rows, so its run leaves the
+    // bottom panel on the log the sweep below reads (a row would switch it to
+    // the table).
+    let stays = "set application_name = 'stays';";
     let url = schema.url().to_string();
-    let mut app = App::launch_for_results_prepared(Some(&url), "select 'stays';", |dir, seed| {
+    let mut app = App::launch_for_results_prepared(Some(&url), stays, |dir, seed| {
         let file = dir.join("running.sql");
         std::fs::write(&file, &script).expect("write seeded script");
         let file = file.canonicalize().expect("canonicalize seeded script");
         let file = file.to_str().expect("utf-8 temp path");
         seed["tabs"] = serde_json::json!([
-            { "script": "select 'stays';", "file": null },
+            { "script": stays, "file": null },
             { "script": script, "file": file },
         ]);
         seed["active_tab"] = 1.into();
@@ -469,7 +475,15 @@ fn closing_running_tab_stops_run() {
     // take the prompt's Stop & Close.
     app.send_keys(&[Mod::Cmd], 'a');
     app.press(&[Mod::Cmd], Key::Return);
-    std::thread::sleep(Duration::from_millis(700));
+    let sleeping = |schema: &mut harness::Schema| {
+        schema
+            .backends()
+            .iter()
+            .any(|(state, query)| state == "active" && query.contains("pg_sleep"))
+    };
+    app.wait_for("the sleep running", harness::DB_TIMEOUT, |_| {
+        sleeping(&mut schema)
+    });
     app.send_keys(&[Mod::Cmd], 'w');
     std::thread::sleep(DIALOG_SETTLE);
     app.click_text("the Stop & Close button", |text| {
@@ -490,8 +504,12 @@ fn closing_running_tab_stops_run() {
         |copied| copied.contains(RUN_HEADER) && !copied.contains("running.sql"),
     );
 
-    // Past the sleep, the cancelled run never reached its second statement.
-    std::thread::sleep(Duration::from_secs(3));
+    // The cancel ends the sleep long before it would end by itself, and the
+    // run stops there: it never reaches its second statement.
+    app.wait_for("the sleep cancelled", harness::DB_TIMEOUT, |_| {
+        !sleeping(&mut schema)
+    });
+    std::thread::sleep(Duration::from_millis(500));
     assert!(
         !schema.table_exists("after_close"),
         "the closed tab's run went on after Stop & Close"
