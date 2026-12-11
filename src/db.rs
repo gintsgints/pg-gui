@@ -141,6 +141,14 @@ pub enum RunEvent {
     /// runner, which owns the notion of a file; a run of one buffer never
     /// sends it.
     File(String),
+    /// The file the last [`RunEvent::File`] announced has finished: how long
+    /// it took, how many statements ran, and why it failed if it did. Sent
+    /// by the batch runner, like `File`.
+    FileDone {
+        elapsed: std::time::Duration,
+        statements: usize,
+        error: Option<String>,
+    },
     /// A statement raised a server notice while running.
     Notice(String),
     /// A statement returned rows.
@@ -1620,6 +1628,7 @@ mod tests {
                     statements.push((n, total));
                 }
                 RunEvent::File(label) => files.push(label),
+                RunEvent::FileDone { .. } => {}
                 RunEvent::Log(line) => {
                     sequence.push(format!("log {}", log.len() + 1));
                     log.push(line);

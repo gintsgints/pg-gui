@@ -699,6 +699,10 @@ impl PgGuiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A run tab has no editor to act on.
+        if self.active_is_run() {
+            return;
+        }
         let ix = self.active_tab;
         // Either the watcher already flagged it, or it changed in the sub-
         // second race since the last poll (the watcher clears the mtime gap

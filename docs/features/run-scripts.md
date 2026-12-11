@@ -19,18 +19,30 @@ re-scan no longer finds drops out of it.
 
 ## How the batch runs
 
+Each batch opens a **run tab** next to the active tab, listing the scripts
+with their status — queued, running, ok, failed or skipped — how many
+statements each ran and how long it took. The header names the connection and
+keeps a running tally; **Stop** cancels the running script and skips the rest.
+
 - **In tree order** — which, for timestamp-named migration files, is the
   order they were written. A script inside a folder you collapsed after
   picking it still runs in its place.
-- **From disk.** A tab's unsaved edits are *not* run; the
-  [message log](message-log.md) notes that they were skipped.
-- **Each file headed by its own `▶ <path>` log line**, because statement
-  numbering restarts per file.
+- **From disk.** A tab's unsaved edits are *not* run; the run's log notes
+  that they were skipped.
 - **Stopping at the first failure** — the same rule as
   `psql -v ON_ERROR_STOP=1`, which is what `sql/00-run-init.sh` uses.
-- **On the active tab's session**, so it sees that tab's
-  [autocommit setting](transactions.md) and any transaction it is holding
-  open.
+- **On a session of its own, autocommitted**: each script commits as it
+  finishes, independent of every editor tab's
+  [transaction](transactions.md).
+
+**Click a script's row** to see its log lines and result sets in the bottom
+panel. While nothing is clicked, the panel follows the script that is
+running.
+
+A run tab stays until you close it, and each batch gets a new one. It belongs
+to its connection like any tab — switch away and the batch keeps running in
+the background (see [Connections](connections.md#what-switching-connection-does))
+— but it is not kept across a restart.
 
 ## One script
 

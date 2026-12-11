@@ -15,15 +15,26 @@ impl PgGuiApp {
     /// draggable divider; the split position is persisted to the config on
     /// drag and restored on launch via the editor panel's initial size.
     fn render_editor_results(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        // The SQL editor with its tab bar; always shown.
-        let editor = v_flex().size_full().child(self.render_tab_bar(cx)).child(
-            div().flex_1().min_h(px(0.)).p_2().child(
-                Editor::new(&self.editor())
-                    .h_full()
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_size(cx.theme().mono_font_size),
-            ),
-        );
+        // The SQL editor with its tab bar; a run tab shows its scripts in
+        // the editor's place.
+        let body = if self.active_is_run() {
+            self.render_script_run(cx)
+        } else {
+            div()
+                .size_full()
+                .p_2()
+                .child(
+                    Editor::new(&self.editor())
+                        .h_full()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_size(cx.theme().mono_font_size),
+                )
+                .into_any_element()
+        };
+        let editor = v_flex()
+            .size_full()
+            .child(self.render_tab_bar(cx))
+            .child(div().flex_1().min_h(px(0.)).child(body));
 
         // The bottom panel is the debug view while a session runs, else the
         // results table, and is hidden entirely (cmd-3) when neither applies.

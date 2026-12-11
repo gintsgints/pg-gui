@@ -62,6 +62,10 @@ impl PgGuiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A run tab has no editor to act on.
+        if self.active_is_run() {
+            return;
+        }
         if self.debug.as_ref().is_some_and(|d| !d.terminated) {
             self.set_status("A debug session is already running", cx);
             return;

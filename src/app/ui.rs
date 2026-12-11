@@ -6,6 +6,7 @@ mod data_model;
 mod db_browser;
 mod debugger;
 mod files;
+mod script_run;
 mod workspace;
 
 use gpui::{

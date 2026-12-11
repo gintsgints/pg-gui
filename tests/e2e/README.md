@@ -214,6 +214,7 @@ lints, without spending a run on a failed connection attempt.
 | `rename_from_context_menu` | Filter to one file, right-click ▸ Rename…, type a new name: the file is renamed on disk (`.sql` forced back on), neighbours untouched. |
 | `delete_from_context_menu` | Filter to one file, right-click ▸ Delete…, Enter confirms: only that file is removed. |
 | `new_folder_from_empty_space` | Right-click the empty space below the rows ▸ New Folder…, type a name: the folder is created in the working folder. |
+| `run_scripts_opens_unpersisted_run_tab` | Picking two scripts and Run Selected Scripts ▸ Enter opens a run tab (`2 script(s) on …`); against the dead seeded connection the first script fails and the second is skipped, both listed; config.json keeps only the editor tab, still selected. |
 | `new_folder_from_folder_row_menu` | Right-click a folder row ▸ New Folder…, type a name: the folder is created inside that folder, not beside it. |
 
 ### `hover`: hover in the editor (needs a database)

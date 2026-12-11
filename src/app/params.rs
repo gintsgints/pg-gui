@@ -304,6 +304,10 @@ impl PgGuiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A run tab has no editor to act on.
+        if self.active_is_run() {
+            return;
+        }
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
         };

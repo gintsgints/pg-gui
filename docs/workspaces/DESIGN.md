@@ -139,6 +139,6 @@ the index alignment in memory.
    file tabs and restoring them; a database-backed one that switches away
    mid-run and finds the result on return.
 2. Background indicator (section 6) — **done**.
-3. Run tab (section 7), with `run_files` reporting per-file outcomes.
+3. Run tab (section 7) — **done**: `run_batch` reports per-file outcomes (`RunEvent::FileDone`). Rows show statements and time; rows affected is not reported.
 
 Each phase ships on its own; phase 1 alone resolves the data-loss bug.

@@ -24,7 +24,7 @@ use crate::{
 
 /// Where a finished run's tab is, as [`PgGuiApp::settle_session`] found it.
 #[derive(Clone, Copy)]
-enum Settled {
+pub(in crate::app) enum Settled {
     /// On the tab bar, at this index.
     Shown(usize),
     /// Parked with a connection other than the active one.
@@ -379,7 +379,11 @@ impl PgGuiApp {
     /// edits to one of them would run something other than what its editor
     /// shows; note that in the log rather than silently running the old
     /// text.
-    fn note_unsaved_scripts(&mut self, tab_id: u64, files: &[(String, PathBuf)]) {
+    pub(in crate::app) fn note_unsaved_scripts(
+        &mut self,
+        tab_id: u64,
+        files: &[(String, PathBuf)],
+    ) {
         let unsaved: Vec<String> = files
             .iter()
             .filter(|(_, path)| {
@@ -397,27 +401,14 @@ impl PgGuiApp {
         }
     }
 
-    /// Run the scripts picked in the files panel, in tree order, on the
-    /// active tab's session — so they see that tab's autocommit setting,
-    /// its open transaction, and report into the connection's log next to
-    /// ordinary Runs.
-    /// Each file is a separate `Session::run`, headed by its own log line,
-    /// and the batch stops at the first file that fails (like
-    /// `psql -v ON_ERROR_STOP=1`, which is how `sql/00-run-init.sh` applies
-    /// the same files). Files that already ran stay committed unless the
-    /// tab is holding a transaction open.
+    /// Run the scripts picked in the files panel, in tree order, in a run
+    /// tab of their own (`app::script_run`) after a confirmation.
     pub(in crate::app) fn run_scripts(
         &mut self,
         _: &RunScripts,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.tabs.get(self.active_tab) else {
-            return;
-        };
-        if tab.running {
-            return;
-        }
         let files = self.selected_script_batch();
         if files.is_empty() {
             self.set_status("No scripts selected", cx);
@@ -436,12 +427,6 @@ impl PgGuiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.tabs.get(self.active_tab) else {
-            return;
-        };
-        if tab.running {
-            return;
-        }
         let label = self.script_label(&path);
         self.prompt_run_scripts(vec![(label, path)], window, cx);
     }
@@ -554,107 +539,6 @@ impl PgGuiApp {
         });
     }
 
-    /// Run a confirmed batch: see [`PgGuiApp::run_scripts`].
-    fn start_script_run(
-        &mut self,
-        files: Vec<(String, PathBuf)>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(tab) = self.tabs.get(self.active_tab) else {
-            return;
-        };
-        if tab.running {
-            return;
-        }
-        let count = files.len();
-
-        let conn = self.config.connection_string.clone();
-        let ix = self.active_tab;
-        let tab_id = self.tabs[ix].id;
-        let autocommit = self.tabs[ix].autocommit;
-        let limits = self.row_limits();
-        let epoch = self.tabs[ix].epoch;
-        let session = self.tabs[ix].session.take();
-        self.start_progress(ix, format!("{count} script(s)"), cx);
-        self.log_run_header(ix, &format!("{count} script(s)"));
-        self.tabs[ix].result.results.clear();
-        self.tabs[ix].result.selected = 0;
-        self.tabs[ix].result.has_more = false;
-        self.note_unsaved_scripts(tab_id, &files);
-        // The per-file lines are the point of a batch; show the log rather
-        // than whatever table the tab was left on, and reveal the panel if
-        // it was hidden — otherwise the run reports into nothing visible.
-        self.bottom_view = BottomView::Log;
-        if !self.config.results_panel_visible {
-            self.config.results_panel_visible = true;
-            self.schedule_save(cx);
-        }
-        self.show_tab_result(ix, cx);
-        self.set_status(format!("Running {count} script(s)…"), cx);
-
-        cx.spawn_in(window, async move |this, cx| {
-            let started = std::time::Instant::now();
-            let opened = cx
-                .background_spawn(async move {
-                    match session {
-                        Some(session) => Ok(session),
-                        None => db::Session::connect(&conn)
-                            .map_err(|e| format!("connection failed: {}", db::describe(&e))),
-                    }
-                })
-                .await;
-            let mut session = match opened {
-                Ok(session) => session,
-                Err(err) => {
-                    this.update_in(cx, |this, window, cx| {
-                        this.on_query_error(tab_id, epoch, None, &err, window, cx);
-                    })
-                    .ok();
-                    return;
-                }
-            };
-            let token = session.cancel_token();
-            this.update(cx, |this, _| this.publish_cancel(tab_id, epoch, token))
-                .ok();
-
-            let (tx, mut events) = futures::channel::mpsc::unbounded();
-            let running = cx.background_spawn(async move {
-                let mut schema_changed = false;
-                let result = run_files(
-                    &mut session,
-                    files,
-                    limits,
-                    autocommit,
-                    &tx,
-                    &mut schema_changed,
-                );
-                (session, result, schema_changed)
-            });
-            while let Some(event) = events.next().await {
-                this.update(cx, |this, cx| this.on_run_event(tab_id, epoch, event, cx))
-                    .ok();
-            }
-            let (session, result, schema_changed) = running.await;
-            let elapsed = started.elapsed();
-            let scope = format!("{count} script(s)");
-
-            this.update_in(cx, |this, window, cx| {
-                // A batch that failed partway still committed the files before
-                // the failing one; their DDL counts even though the run errs.
-                if result.is_err() && schema_changed {
-                    this.invalidate_lsp_schema();
-                }
-                match result {
-                    Ok(run) => this.on_query_ok(tab_id, epoch, session, &run, &scope, elapsed, cx),
-                    Err(err) => this.on_query_error(tab_id, epoch, Some(session), &err, window, cx),
-                }
-            })
-            .ok();
-        })
-        .detach();
-    }
-
     /// Put a finished query's session back on its tab and clear the running
     /// state. Returns where the tab is — on the tab bar, or parked with its
     /// connection — or `None` when the tab was closed, its connection was
@@ -697,7 +581,12 @@ impl PgGuiApp {
 
     /// Hand a run's cancel token to its tab, wherever it is, so Cancel (or
     /// closing the tab) can abort it.
-    fn publish_cancel(&mut self, tab_id: u64, epoch: u64, token: postgres::CancelToken) {
+    pub(in crate::app) fn publish_cancel(
+        &mut self,
+        tab_id: u64,
+        epoch: u64,
+        token: postgres::CancelToken,
+    ) {
         if let Some(tab) = self.tab_by_id_mut(tab_id).filter(|tab| tab.epoch == epoch) {
             tab.cancel = Some(token);
         }
@@ -737,7 +626,7 @@ impl PgGuiApp {
     /// progress or a result set for its tab — a set joins the selector and is
     /// shown right away, so a long block's output appears statement by
     /// statement instead of all at the end.
-    fn on_run_event(
+    pub(in crate::app) fn on_run_event(
         &mut self,
         tab_id: u64,
         epoch: u64,
@@ -750,6 +639,13 @@ impl PgGuiApp {
         // `ix` is set only for a tab on the tab bar; a parked one still
         // collects its progress and result sets, just without the UI.
         let ix = self.tab_index_by_id(tab_id);
+        if self
+            .tab_by_id_mut(tab_id)
+            .is_some_and(|tab| tab.run.is_some())
+        {
+            self.on_script_run_event(tab_id, ix, event, cx);
+            return;
+        }
         let mut rows = false;
         let mut logged = false;
         match event {
@@ -769,17 +665,8 @@ impl PgGuiApp {
                     progress.statement = Some((n, total));
                 }
             }
-            db::RunEvent::File(label) => {
-                if let Some(progress) = self
-                    .tab_by_id_mut(tab_id)
-                    .and_then(|tab| tab.progress.as_mut())
-                {
-                    progress.file = Some(SharedString::from(label));
-                    // Each file numbers its statements from 1 again; drop the
-                    // previous file's count until this one announces its first.
-                    progress.statement = None;
-                }
-            }
+            // Only a run tab runs a batch of files (`on_script_run_event`).
+            db::RunEvent::File(_) | db::RunEvent::FileDone { .. } => {}
             db::RunEvent::Result(set) => {
                 let Some(tab) = self.tab_by_id_mut(tab_id) else {
                     return;
@@ -842,7 +729,7 @@ impl PgGuiApp {
     /// it did. The rows and log lines already arrived through
     /// [`Self::on_run_event`].
     #[allow(clippy::too_many_arguments)]
-    fn on_query_ok(
+    pub(in crate::app) fn on_query_ok(
         &mut self,
         tab_id: u64,
         epoch: u64,
@@ -875,6 +762,7 @@ impl PgGuiApp {
         if let Some(tab) = self.tab_by_id_mut(tab_id) {
             tab.result.has_more = more;
         }
+        self.finish_script_run(tab_id);
         let Settled::Shown(ix) = settled else {
             // The language server follows the active connection only, and
             // reloads its schema when this one is selected again.
@@ -918,7 +806,7 @@ impl PgGuiApp {
     /// Record a failed query on its tab: keep a live session (so an aborted
     /// transaction can still be rolled back), discard a dead or superseded
     /// one, clear the tab's result, and surface the error.
-    fn on_query_error(
+    pub(in crate::app) fn on_query_error(
         &mut self,
         tab_id: u64,
         epoch: u64,
@@ -951,6 +839,7 @@ impl PgGuiApp {
             tab.session = session.filter(|s| !s.is_closed());
             tab.result.has_more = false;
         }
+        self.finish_script_run(tab_id);
         let Some(ix) = shown else {
             // Parked: no dialog over a connection the error has nothing to do
             // with; the full error waits in the tab's log.
@@ -1033,7 +922,7 @@ impl PgGuiApp {
 
     /// The row limits a Run takes from config: `fetch_size` per cursor batch
     /// and `max_result_rows` for everything else (`0` means no cap).
-    fn row_limits(&self) -> db::RowLimits {
+    pub(in crate::app) fn row_limits(&self) -> db::RowLimits {
         db::RowLimits {
             batch_size: self.config.fetch_size.max(1),
             max_rows: (self.config.max_result_rows > 0).then_some(self.config.max_result_rows),
@@ -1129,6 +1018,10 @@ impl PgGuiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A run tab has no editor to act on.
+        if self.active_is_run() {
+            return;
+        }
         let ix = self.active_tab;
         if self.tabs.get(ix).is_none_or(|tab| tab.running) {
             return;
@@ -1229,36 +1122,4 @@ impl PgGuiApp {
         })
         .detach();
     }
-}
-
-/// Run `files` in order on `session`, stopping at the first failure.
-/// `schema_changed` collects [`db::RunResult::schema_changed`] across the
-/// files that finished, so the caller learns of committed DDL even when a
-/// later file fails and the whole call returns `Err`.
-fn run_files(
-    session: &mut db::Session,
-    files: Vec<(String, PathBuf)>,
-    limits: db::RowLimits,
-    autocommit: bool,
-    progress: &db::Progress,
-    schema_changed: &mut bool,
-) -> Result<db::RunResult, String> {
-    let mut statements = 0;
-    let mut more = false;
-    for (label, path) in files {
-        let sql = std::fs::read_to_string(&path).map_err(|err| format!("{label}: {err}"))?;
-        let _ = progress.unbounded_send(db::RunEvent::File(label.clone()));
-        let _ = progress.unbounded_send(db::RunEvent::Log(format!("▶ {label}")));
-        let run = session
-            .run(&sql, limits, autocommit, progress)
-            .map_err(|err| format!("{label}: {err}"))?;
-        statements += run.statements;
-        more = run.more;
-        *schema_changed |= run.schema_changed;
-    }
-    Ok(db::RunResult {
-        statements,
-        more,
-        schema_changed: *schema_changed,
-    })
 }

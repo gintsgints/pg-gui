@@ -95,6 +95,9 @@ pub(super) struct EditorTab {
     /// Work in flight captures it at the start; a mismatch when it returns
     /// means the session belongs to the old server and is dropped.
     pub(super) epoch: u64,
+    /// Set on a run tab (`app::script_run`): the batch it runs. Its editor
+    /// is then never shown, nor persisted.
+    pub(super) run: Option<super::script_run::ScriptRun>,
     /// This tab's last query output, mirrored into the shared results table
     /// while the tab is active and restored when it is reactivated. Its
     /// messages go to the connection's log instead, tagged with its id.
@@ -350,6 +353,7 @@ impl PgGuiApp {
             progress: None,
             cancel: None,
             epoch: 0,
+            run: None,
             result: TabResult::default(),
         }
     }
@@ -1065,6 +1069,9 @@ impl PgGuiApp {
 
     /// A tab's display name: its file name, or "untitled".
     pub(super) fn tab_label(&self, ix: usize) -> String {
+        if let Some(run) = &self.tabs[ix].run {
+            return format!("Run · {} script(s)", run.entries.len());
+        }
         self.tabs[ix]
             .path
             .as_deref()

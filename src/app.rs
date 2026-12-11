@@ -41,6 +41,7 @@ mod objects;
 mod output;
 mod params;
 mod queries;
+mod script_run;
 mod tab;
 mod ui;
 mod view;
@@ -516,6 +517,22 @@ pub struct PgGuiApp {
 /// line the log lines below it could not be told apart. Stops at the first
 /// file that fails to be read or that a statement fails in, and reports it
 /// named. Blocking; called on the background executor.
+/// Drop the entries of `tabs` whose `is_run` flag is set — the mirror's
+/// placeholders for run tabs — keeping `active` on the same tab, or on the
+/// one before it when that was a run tab. Flags and tabs that no longer line
+/// up (an external edit) are left alone.
+fn strip_run_tabs(tabs: &mut Vec<config::ScriptTab>, active: &mut usize, is_run: &[bool]) {
+    if is_run.len() != tabs.len() {
+        return;
+    }
+    let runs_before = is_run.iter().take(*active).filter(|run| **run).count();
+    let mut flags = is_run.iter();
+    tabs.retain(|_| !flags.next().copied().unwrap_or(false));
+    *active = active
+        .saturating_sub(runs_before)
+        .min(tabs.len().saturating_sub(1));
+}
+
 /// A running clock for the status bar: `0.4s` below a minute, `1m 05s`
 /// above it. Deliberately not `Duration`'s `Debug` formatting, which the
 /// finished-run log lines use — that switches units as it goes (`843ms`,
@@ -786,7 +803,30 @@ impl PgGuiApp {
         for (cfg, tab) in self.config.tabs.iter_mut().zip(&self.tabs) {
             cfg.disk_time = tab.disk_time;
         }
-        config::save(&self.config);
+        // Run tabs are not persisted: their batch is over once the app is.
+        // The mirror keeps a placeholder for each, so it is filtered here.
+        let has_run = |tabs: &[EditorTab]| tabs.iter().any(|tab| tab.run.is_some());
+        if has_run(&self.tabs) || self.workspaces.values().any(|w| has_run(&w.tabs)) {
+            let mut out = self.config.clone();
+            strip_run_tabs(
+                &mut out.tabs,
+                &mut out.active_tab,
+                &self
+                    .tabs
+                    .iter()
+                    .map(|tab| tab.run.is_some())
+                    .collect::<Vec<_>>(),
+            );
+            for (key, workspace) in &self.workspaces {
+                if let Some(parked) = out.parked_tabs.get_mut(key) {
+                    let runs: Vec<bool> = workspace.tabs.iter().map(|t| t.run.is_some()).collect();
+                    strip_run_tabs(&mut parked.tabs, &mut parked.active_tab, &runs);
+                }
+            }
+            config::save(&out);
+        } else {
+            config::save(&self.config);
+        }
         self.config_disk_time = config::modified_time();
     }
 
@@ -1302,7 +1342,19 @@ impl PgGuiApp {
             };
         }
 
-        if self.config.tabs != old.tabs || self.config.active_tab != old.active_tab {
+        // What the file holds is the mirror without its run-tab placeholders.
+        let mut written = old.tabs.clone();
+        let mut written_active = old.active_tab;
+        strip_run_tabs(
+            &mut written,
+            &mut written_active,
+            &self
+                .tabs
+                .iter()
+                .map(|tab| tab.run.is_some())
+                .collect::<Vec<_>>(),
+        );
+        if self.config.tabs != written || self.config.active_tab != written_active {
             self.rebuild_tabs(window, cx);
         }
 
@@ -1685,6 +1737,26 @@ impl Render for PgGuiApp {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn strip_run_tabs_keeps_the_active_tab() {
+        let tab = |script: &str| crate::config::ScriptTab {
+            script: script.to_string(),
+            ..crate::config::ScriptTab::default()
+        };
+        let mut tabs = vec![tab("a"), tab(""), tab("b"), tab("")];
+        let mut active = 2;
+        super::strip_run_tabs(&mut tabs, &mut active, &[false, true, false, true]);
+        let scripts: Vec<&str> = tabs.iter().map(|t| t.script.as_str()).collect();
+        assert_eq!(scripts, ["a", "b"]);
+        assert_eq!(active, 1, "still on b");
+
+        // A run tab that was active hands over to the tab before it.
+        let mut tabs = vec![tab("a"), tab("")];
+        let mut active = 1;
+        super::strip_run_tabs(&mut tabs, &mut active, &[false, true]);
+        assert_eq!(active, 0);
+    }
+
     use std::path::{Path, PathBuf};
 
     use super::{

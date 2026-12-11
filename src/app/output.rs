@@ -35,6 +35,15 @@ impl PgGuiApp {
     /// view is there and the line is the active tab's, so a long script's log
     /// stays live without yanking a user who scrolled up back down.
     pub(in crate::app) fn push_log(&mut self, tab_id: u64, text: impl Into<SharedString>) {
+        // A run tab files its lines by script rather than in the log.
+        let follow_run = self.log_shows(tab_id) && self.log_at_bottom();
+        if let Some(run) = self.tab_by_id_mut(tab_id).and_then(|tab| tab.run.as_mut()) {
+            run.push_log(text.into());
+            if follow_run {
+                self.log_scroll.scroll_to_bottom();
+            }
+            return;
+        }
         if self.tab_index_by_id(tab_id).is_none() {
             if let Some(workspace) = self
                 .workspaces
@@ -82,6 +91,13 @@ impl PgGuiApp {
 
     /// The lines the Log view shows: the active tab's.
     pub(in crate::app) fn shown_log(&self) -> Vec<SharedString> {
+        if let Some(run) = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|tab| tab.run.as_ref())
+        {
+            return run.shown_log();
+        }
         self.conn_log
             .iter()
             .filter(|line| self.log_shows(line.tab))
@@ -92,6 +108,11 @@ impl PgGuiApp {
     /// Clear what the Log view shows: the active tab's lines, leaving the
     /// other tabs' alone.
     pub(in crate::app) fn clear_shown_log(&mut self) {
+        let active = self.active_tab;
+        if let Some(run) = self.tabs.get_mut(active).and_then(|tab| tab.run.as_mut()) {
+            run.clear_shown_log();
+            return;
+        }
         if let Some(id) = self.tabs.get(self.active_tab).map(|tab| tab.id) {
             self.drop_tab_log(id);
         }
@@ -141,6 +162,10 @@ impl PgGuiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A run tab has no editor to act on.
+        if self.active_is_run() {
+            return;
+        }
         if self.active_running() {
             return;
         }

@@ -246,6 +246,10 @@ impl PgGuiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A run tab has no editor to act on.
+        if self.active_is_run() {
+            return;
+        }
         if self.ai_running {
             return;
         }
@@ -548,6 +552,10 @@ impl PgGuiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A run tab has no editor to act on.
+        if self.active_is_run() {
+            return;
+        }
         if !self.tabs[self.active_tab].is_sql() {
             self.set_status("Format unavailable — not an SQL file", cx);
             return;

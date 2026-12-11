@@ -420,12 +420,17 @@ impl PgGuiApp {
                 this.new_file(&NewFile, window, cx);
             }));
 
+        // A run tab runs autocommitted on a session of its own, so the
+        // transaction controls have nothing to act on there.
+        let run_tab = self.active_is_run();
         h_flex()
             .gap_1()
             .px_1()
-            .child(autocommit_btn)
-            .child(commit_btn)
-            .child(rollback_btn)
+            .when(!run_tab, |this| {
+                this.child(autocommit_btn)
+                    .child(commit_btn)
+                    .child(rollback_btn)
+            })
             .child(cancel_btn)
             .child(new_tab_btn)
     }

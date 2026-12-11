@@ -235,3 +235,46 @@ fn new_script_from_folder_row_menu() {
 
     app.quit();
 }
+
+/// Running scripts opens a run tab listing them, instead of running in the
+/// active editor tab; it is not persisted. No database: the seeded
+/// connection points at a port nothing listens on, so the first script fails
+/// to connect and the second is skipped — the run tab still lists both.
+#[test]
+fn run_scripts_opens_unpersisted_run_tab() {
+    let mut app = App::launch_with_folder(&["a_first.sql", "b_second.sql"]);
+    let first = app.work_dir().join("a_first.sql");
+
+    // A plain click opens a_first and anchors; shift-click picks both.
+    app.click_files_row(Button::Left, 0);
+    app.click_files_row_with(&[Mod::Shift], 1, false);
+    let before = app.wait_for_config("a_first open", |c| {
+        active_file(c).is_some_and(|file| same_file(file, &first))
+    });
+
+    app.click_menu("Connection", "Run Selected Scripts");
+    app.press(&[], Key::Return);
+    app.wait_for("the run tab", harness::REACT_TIMEOUT, |app| {
+        app.find_text(|text| text.contains("2 script(s) on"))
+            .is_some()
+    });
+    // The connection failure is also reported in a dialog.
+    app.press(&[], Key::Escape);
+    app.wait_for("the scripts' outcomes", harness::REACT_TIMEOUT, |app| {
+        app.find_text(|text| text.contains("failed")).is_some()
+            && app.find_text(|text| text.contains("skipped")).is_some()
+    });
+
+    // config.json still holds only the editor tab, still selected.
+    let after = app.config();
+    assert_eq!(
+        after["tabs"], before["tabs"],
+        "the run tab is not persisted"
+    );
+    assert!(
+        active_file(&after).is_some_and(|file| same_file(file, &first)),
+        "the persisted selection stays on an editor tab: {after}"
+    );
+
+    app.quit();
+}
