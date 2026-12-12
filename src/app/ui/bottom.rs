@@ -1,8 +1,8 @@
 //! The bottom panel: result table, message log and plan flame graph.
 
 use gpui::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
+    AnyElement, Context, HighlightStyle, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use gpui_base::SelectableText;
 use gpui_component::{
@@ -219,11 +219,23 @@ impl PgGuiApp {
             // `div` child takes no part in window selection, and runs sharing
             // a selection handle each overwrite the others' text, so a drag
             // across several lines (and its cmd-c) needs them in one element.
-            v_flex().w_full().child(SelectableText::with_handle(
-                "log-text",
-                self.log_selection.clone(),
-                SharedString::from(shown.join("\n")),
-            ))
+            // Each line's time is drawn muted so the messages stand out.
+            let stamp = HighlightStyle {
+                color: Some(cx.theme().muted_foreground),
+                ..HighlightStyle::default()
+            };
+            v_flex().w_full().child(
+                SelectableText::with_handle(
+                    "log-text",
+                    self.log_selection.clone(),
+                    SharedString::from(shown.join("\n")),
+                )
+                .highlights(
+                    crate::app::output::stamp_ranges(&shown)
+                        .into_iter()
+                        .map(|range| (range, stamp)),
+                ),
+            )
         };
         v_flex()
             .size_full()

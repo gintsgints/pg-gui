@@ -39,6 +39,34 @@ fn stamped(at: chrono::DateTime<chrono::Local>, text: &str) -> SharedString {
     format!("{} {text}", at.format("%H:%M:%S")).into()
 }
 
+/// Byte length of the `HH:MM:SS` prefix [`stamped`] writes.
+const STAMP_LEN: usize = "00:00:00".len();
+
+/// The byte ranges of each line's time prefix in `lines` joined with `\n`,
+/// as the Log view joins them, so it can draw the times apart from the text.
+/// A line without one is skipped; a line's own embedded newlines only move
+/// the offset of the next.
+pub(in crate::app) fn stamp_ranges(lines: &[SharedString]) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::with_capacity(lines.len());
+    let mut start = 0;
+    for line in lines {
+        let is_stamp = line.as_bytes().get(..STAMP_LEN).is_some_and(|prefix| {
+            prefix.iter().enumerate().all(|(ix, byte)| {
+                if ix % 3 == 2 {
+                    *byte == b':'
+                } else {
+                    byte.is_ascii_digit()
+                }
+            })
+        });
+        if is_stamp {
+            ranges.push(start..start + STAMP_LEN);
+        }
+        start += line.len() + 1;
+    }
+    ranges
+}
+
 impl PgGuiApp {
     /// Append a line to the connection's log on behalf of tab `tab_id`.
     /// A line for a tab parked with another connection goes to that
@@ -341,7 +369,7 @@ mod tests {
 
     use chrono::TimeZone as _;
 
-    use super::{LOG_CAP, push_capped, stamped};
+    use super::{LOG_CAP, push_capped, stamp_ranges, stamped};
     use crate::app::LogLine;
 
     fn line(tab: u64, text: &str) -> LogLine {
@@ -360,6 +388,27 @@ mod tests {
         assert_eq!(
             stamped(at, "── untitled · statement").as_ref(),
             "09:05:07 ── untitled · statement"
+        );
+    }
+
+    #[test]
+    fn stamp_ranges_follow_the_joined_text() {
+        let lines: Vec<gpui::SharedString> = [
+            "09:05:07 ── untitled · statement",
+            "no stamp here",
+            "09:05:08 ERROR: x\n  DETAIL: y",
+            "09:05:09 ok",
+        ]
+        .map(Into::into)
+        .to_vec();
+        let joined = lines.join("\n");
+        let ranges = stamp_ranges(&lines);
+        assert_eq!(
+            ranges
+                .iter()
+                .map(|r| &joined[r.clone()])
+                .collect::<Vec<_>>(),
+            ["09:05:07", "09:05:08", "09:05:09"]
         );
     }
 
