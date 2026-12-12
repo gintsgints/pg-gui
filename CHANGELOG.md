@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.12.0
+
+### New features
+
+- **Tabs per connection** — switching connection parks the whole tab bar with its sessions and message log, so runs and open transactions keep going and come back on return
+- **Background activity** — the status bar shows work on parked connections (running, open transaction, done, failed) and switches there on click; the connection picker marks them too
+- **Run tabs** (`cmd-shift-enter`) — Run Scripts executes the batch in a tab of its own, one row per script with status, statement count and time, and per-script results and log
+- **Parameterized queries** (`cmd-option-enter`) — `$n` placeholders filled from a dialog, `@param` comments or a pasted server-log `Parameters:` line, remembered per file
+- **Plain-text files** — any file can be opened; non-SQL files open as plain text without SQL language features
+- **Message log timestamps** — every line starts with its time, drawn muted
+- **Scroll to last line** — a button in the log view jumps to the newest line
+- **Active tab marker** — a line along the top edge of the active tab
+- **Copy with column names** — copying the whole results table includes the header row
+- **Quit guard** — quitting while a tab runs SQL offers Keep Running or Stop & Quit
+- More default snippets for index status
+
+### Fixes
+
+- Each tab shows only its own message log lines
+- cmd-q while a dialog is open no longer quits past running SQL
+- AI requests retry over IPv4 when IPv6 is blocked
+
+### Other
+
+- Moved to gpui-kit `my_fixes5` and postgres-language-server `pg_gui_3` (tree-sitter 0.27)
+- README no longer links to `scenario.md`
+- Deterministic e2e test for closing a running tab
+
 ## v0.11.0
 
 ### New features
