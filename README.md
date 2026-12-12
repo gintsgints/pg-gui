@@ -19,8 +19,8 @@ A small desktop app for editing and executing PostgreSQL scripts, built with
   remembered per file
 - **[Copying from the results grid](docs/features/results-copy.md)** — `cmd-c`
   on a cell, row or column
-- **[Message log](docs/features/message-log.md)** — per-statement timings and
-  the server's own `RAISE NOTICE` output
+- **[Message log](docs/features/message-log.md)** — timestamped, per tab,
+  with per-statement timings and the server's own `RAISE NOTICE` output
 - **[Transactions](docs/features/transactions.md)** — per-tab autocommit,
   Commit / Rollback, Cancel Query
 - **[Exporting results](docs/features/export.md)** — every row as CSV or as a
@@ -41,7 +41,8 @@ A small desktop app for editing and executing PostgreSQL scripts, built with
   inline Test Connection, tabs parked per connection with their
   sessions, so runs and transactions survive a switch
 - **[Opening and saving scripts](docs/features/files.md)** — native dialogs,
-  one tab per file, dirty and changed-on-disk prompts
+  one tab per file, dirty and changed-on-disk prompts; non-SQL files open as
+  plain text
 - **[Palette](docs/features/palette.md)** — `cmd-p` finds a file in the
   working folder; `>` switches it to snippets, `:` to commands
 - **[Snippets](docs/features/snippets.md)** — `New:` templates with tab stops,
@@ -49,7 +50,8 @@ A small desktop app for editing and executing PostgreSQL scripts, built with
 - **[Creating scripts in place](docs/features/new-scripts.md)** — the "+" on
   the files panel's title row or on a folder
 - **[Running scripts from the files panel](docs/features/run-scripts.md)** —
-  `cmd-shift-enter` for a batch that stops at the first failure
+  `cmd-shift-enter` for a batch, in a run tab of its own, that stops at the
+  first failure
 - **[Themes](docs/features/themes.md)** — Catppuccin Mocha and Latte, or
   follow the system
 - **[AI completion](docs/features/ai-completion.md)** (optional) — fix a
@@ -197,7 +199,7 @@ or `F1` (Linux) in the app to see this list in a dialog. On Linux, `cmd` is
 | `cmd-t` | New script tab |
 | `cmd-w` | Close the tab |
 | `ctrl-tab` / `ctrl-shift-tab` | Next / previous tab |
-| `cmd-o` | Open a `.sql` file |
+| `cmd-o` | Open a file (non-SQL files open as plain text) |
 | `cmd-s` | Save (Save As on first save) |
 | `cmd-1` | Show or hide the database browser |
 | `cmd-b` / `cmd-2` | Show or hide the files panel |
