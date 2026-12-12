@@ -31,8 +31,8 @@ keeps a running tally; **Stop** cancels the running script and skips the rest.
   that they were skipped.
 - **Stopping at the first failure** — the same rule as
   `psql -v ON_ERROR_STOP=1`, which is what `sql/00-run-init.sh` uses.
-- **On a session of its own, autocommitted**: each script commits as it
-  finishes, independent of every editor tab's
+- **On a session of its own, autocommitted**: each statement commits as it
+  finishes, so a script that fails partway keeps what ran before the failure, independent of every editor tab's
   [transaction](transactions.md).
 
 **Click a script's row** to see its log lines and result sets in the bottom

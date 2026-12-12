@@ -252,6 +252,10 @@ pub struct Session {
     /// A cursor-only transaction (autocommit on) is open, committed when the
     /// cursor is closed.
     implicit_txn: bool,
+    /// A statement that changes the schema has been committed since the last
+    /// [`Self::take_schema_changed`] (autocommit on, so each statement
+    /// commits as it finishes).
+    committed_ddl: bool,
 }
 
 /// What a session remembers about its open user transaction.
@@ -373,6 +377,7 @@ impl Session {
             cursor_open: false,
             txn: None,
             implicit_txn: false,
+            committed_ddl: false,
         })
     }
 
@@ -430,11 +435,17 @@ impl Session {
     ///
     /// A lone SELECT-style statement is paged through a server-side cursor
     /// (first `limits.batch_size` rows sent, `more` set when the cursor is
-    /// left open); any other result set keeps at most `limits.max_rows`. With `autocommit` off, statements run inside a transaction
-    /// started on the first Run and ended only by
-    /// [`Self::commit`]/[`Self::rollback`]. Postgres wraps a multi-statement
-    /// simple query in an implicit transaction; with autocommit on a block is
-    /// wrapped in an explicit one here so it stays all-or-nothing either way.
+    /// left open); any other result set keeps at most `limits.max_rows`.
+    ///
+    /// With `autocommit` off, statements run inside a transaction started on
+    /// the first Run and ended only by [`Self::commit`]/[`Self::rollback`].
+    /// With it on, every statement commits on its own as it finishes — the
+    /// way `psql` runs a file — so a block that fails partway keeps what the
+    /// statements before the failure did, and statements Postgres refuses
+    /// inside a transaction block (`REINDEX … CONCURRENTLY`, `VACUUM`,
+    /// `CREATE DATABASE`, …) run within a block too. A caller that sees the
+    /// run fail asks [`Self::take_schema_changed`] whether those earlier
+    /// statements committed DDL.
     pub fn run(
         &mut self,
         sql: &str,
@@ -470,12 +481,6 @@ impl Session {
         // Only a lone statement pages through a cursor: within a block the
         // cursor would have to stay open across the statements that follow.
         let single = ranges.len() == 1;
-        let wrap = ranges.len() > 1 && self.txn.is_none();
-        if wrap {
-            self.client
-                .batch_execute("BEGIN")
-                .map_err(|e| describe(&e))?;
-        }
         let mut more = false;
         for (n, range) in ranges.iter().enumerate() {
             let paged = single.then_some(limits.batch_size);
@@ -487,42 +492,30 @@ impl Session {
                 },
             );
             let binding = bindings.get(n).and_then(Option::as_ref);
-            match self.run_statement(
-                n + 1,
-                &sql[range.clone()],
-                binding,
-                paged,
-                limits.max_rows,
-                progress,
-            ) {
-                Ok(left_open) => more = left_open,
-                Err(error) => {
-                    if wrap {
-                        let _ = self.client.batch_execute("ROLLBACK");
-                    }
-                    return Err(error);
+            let statement = &sql[range.clone()];
+            more =
+                self.run_statement(n + 1, statement, binding, paged, limits.max_rows, progress)?;
+            if changes_schema(statement) {
+                match self.txn.as_mut() {
+                    Some(txn) => txn.changed_schema = true,
+                    None => self.committed_ddl = true,
                 }
             }
         }
-        if wrap {
-            self.client
-                .batch_execute("COMMIT")
-                .map_err(|e| describe(&e))?;
-        }
-        let ddl = ranges
-            .iter()
-            .any(|range| changes_schema(&sql[range.clone()]));
-        let schema_changed = if let Some(txn) = self.txn.as_mut() {
-            txn.changed_schema |= ddl;
-            false
-        } else {
-            ddl
-        };
         Ok(RunResult {
             statements: ranges.len(),
             more,
-            schema_changed,
+            schema_changed: self.take_schema_changed(),
         })
+    }
+
+    /// Whether a statement that changes the schema has been committed since
+    /// the last call, clearing the flag. A successful run reports it as
+    /// [`RunResult::schema_changed`]; after a failed one the caller asks
+    /// here, since autocommit has kept what the statements before the
+    /// failure did.
+    pub fn take_schema_changed(&mut self) -> bool {
+        std::mem::take(&mut self.committed_ddl)
     }
 
     /// Run the `n`th statement of a run, pushing its log line and — when it
@@ -2047,11 +2040,11 @@ mod tests {
 
     #[test]
     #[ignore = "requires the docker compose database on localhost:5433"]
-    fn batch_failure_keeps_the_log_and_rolls_back() {
+    fn batch_failure_keeps_the_log_and_what_ran_before_it() {
         let mut session = Session::connect(CONN).unwrap();
         let (error, log) = run(
             &mut session,
-            "CREATE TEMP TABLE _pg_gui_rollback (x int);
+            "CREATE TEMP TABLE _pg_gui_kept (x int);
              SELECT no_such_function();",
             10,
         )
@@ -2060,11 +2053,13 @@ mod tests {
         assert_eq!(log.len(), 2, "{log:?}");
         assert!(log[1].contains("failed:"), "{log:?}");
         assert!(error.contains("no_such_function"), "{error}");
-        // Autocommit wrapped the block in a transaction, so the table the
-        // first statement created is gone again.
+        // Autocommit committed the first statement before the second
+        // failed, so the table it created is still there, and the run's DDL
+        // is reported even though the run failed.
+        assert!(session.take_schema_changed());
         let check = run(
             &mut session,
-            "SELECT to_regclass('pg_temp._pg_gui_rollback') IS NULL",
+            "SELECT to_regclass('pg_temp._pg_gui_kept') IS NOT NULL",
             10,
         )
         .unwrap();

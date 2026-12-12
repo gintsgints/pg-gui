@@ -264,8 +264,8 @@ pub(super) fn apply_event(tab: &mut EditorTab, event: db::RunEvent) -> bool {
 /// Run `files` in order on `session`, each its own autocommitted
 /// `Session::run`, announcing every file before it starts and reporting how
 /// it ended after. Stops at the first file that cannot be read or fails.
-/// `schema_changed` collects committed DDL across the files that finished,
-/// so a batch failing late still reports what the earlier files changed.
+/// `schema_changed` collects committed DDL across the files that ran,
+/// so a batch failing late still reports what was committed before it.
 /// Blocking; called on the background executor.
 fn run_batch(
     session: &mut db::Session,
@@ -294,6 +294,9 @@ fn run_batch(
             statements: ran,
             error,
         });
+        // A file that failed partway still committed the statements before
+        // the failing one.
+        *schema_changed |= session.take_schema_changed();
         let run = outcome?;
         statements += run.statements;
         *schema_changed |= run.schema_changed;

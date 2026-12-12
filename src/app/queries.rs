@@ -146,12 +146,19 @@ impl PgGuiApp {
                 this.update(cx, |this, cx| this.on_run_event(tab_id, epoch, event, cx))
                     .ok();
             }
-            let (session, result) = running.await;
+            let (mut session, result) = running.await;
             let elapsed = started.elapsed();
 
             this.update_in(cx, |this, window, cx| match result {
                 Ok(run) => this.on_query_ok(tab_id, epoch, session, &run, scope, elapsed, cx),
-                Err(err) => this.on_query_error(tab_id, epoch, Some(session), &err, window, cx),
+                Err(err) => {
+                    // Autocommit kept what the statements before the failing
+                    // one did; their DDL counts even though the run errs.
+                    if session.take_schema_changed() {
+                        this.invalidate_lsp_schema();
+                    }
+                    this.on_query_error(tab_id, epoch, Some(session), &err, window, cx);
+                }
             })
             .ok();
         })

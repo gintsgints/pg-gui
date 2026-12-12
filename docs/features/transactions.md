@@ -7,7 +7,12 @@ Session menu drives it.
 
 Autocommit is a **per-tab** toggle:
 
-- **On** (the default): every Run commits on its own.
+- **On** (the default): every statement commits on its own as it finishes,
+  the way `psql` runs a file. A block that fails partway keeps what the
+  statements before the failure did, and statements Postgres refuses inside
+  a transaction block — `REINDEX … CONCURRENTLY`, `CREATE INDEX
+  CONCURRENTLY`, `VACUUM`, `CREATE DATABASE` — run fine within a block.
+  Turn autocommit off when a block should be all-or-nothing.
 - **Off**: Run opens a transaction and leaves it open. **Commit** or
   **Rollback** in the Session menu ends it.
 
