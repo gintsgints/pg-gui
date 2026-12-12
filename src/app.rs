@@ -373,6 +373,15 @@ enum DbSchemaLoad {
     Failed(String),
 }
 
+/// Where a quit stands, beyond the immediate checks of `guard_quit`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuitState {
+    Idle,
+    /// Stop & Quit was chosen: every run was cancelled and the app quits
+    /// once the last one has ended (see `PgGuiApp::stop_all_and_quit`).
+    AfterStop,
+}
+
 pub struct PgGuiApp {
     tabs: Vec<EditorTab>,
     active_tab: usize,
@@ -466,6 +475,8 @@ pub struct PgGuiApp {
     /// has work in flight. Guards against a second run stacking another loop.
     ticking: bool,
     ai_running: bool,
+    /// Whether a quit waits on cancelled runs (Stop & Quit).
+    quit: QuitState,
     /// Next id handed to a new tab; only ever increments (see [`EditorTab::id`]).
     next_tab_id: u64,
     /// The tabs of connections other than the active one, keyed by
@@ -710,6 +721,7 @@ impl PgGuiApp {
             status: "Ready".into(),
             ticking: false,
             ai_running: false,
+            quit: QuitState::Idle,
             next_tab_id,
             workspaces: HashMap::new(),
             combo_marks: Vec::new(),
@@ -1647,6 +1659,16 @@ impl Render for PgGuiApp {
         if self.connection_marks() != self.combo_marks {
             cx.defer_in(window, |this, window, cx| {
                 this.sync_connection_combo(window, cx);
+            });
+        }
+        // Stop & Quit waits for the cancelled runs, which end in callbacks
+        // that have no window to quit (or ask about unsaved edits) from.
+        if self.quit == QuitState::AfterStop && !self.has_running_tabs() {
+            self.quit = QuitState::Idle;
+            cx.defer_in(window, |this, window, cx| {
+                if this.guard_quit(window, cx) {
+                    cx.quit();
+                }
             });
         }
         // Dialogs, sheets and notifications are drawn by gpui-component's own

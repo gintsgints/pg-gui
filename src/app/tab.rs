@@ -941,41 +941,88 @@ impl PgGuiApp {
         labels
     }
 
-    /// Refuse to quit while SQL is running, naming the tabs that run it.
-    /// There is deliberately no "quit anyway": the user stops each run first
-    /// (Cancel, or closing the tab), so nothing is cut off mid-statement.
+    /// Refuse to quit while SQL is running, naming the tabs that run it,
+    /// and offer to stop them first. There is deliberately no "quit anyway":
+    /// quitting under a run would leave its statement going on the server
+    /// until the backend noticed the dropped connection.
     fn prompt_quit_running(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_dialog(cx) {
             return;
         }
         let running = self.tab_labels_where(|tab| tab.running);
         let message = if let [name] = running.as_slice() {
-            format!("“{name}” is still running SQL. Stop it before quitting.")
+            format!(
+                "“{name}” is still running SQL. Stop it and quit? A transaction it \
+                 holds open is rolled back."
+            )
         } else {
             format!(
-                "{} tabs are still running SQL: {}. Stop them before quitting.",
+                "{} tabs are still running SQL: {}. Stop them and quit? Transactions \
+                 they hold open are rolled back.",
                 running.len(),
                 running.join(", ")
             )
         };
+        let app = cx.weak_entity();
         window.open_dialog(cx, move |dialog, _, _| {
-            dialog.title("Still running").w(px(420.)).child(
+            let stop = app.clone();
+            dialog.title("Still running").w(px(440.)).child(
                 v_flex()
                     .gap_4()
                     .pb_2()
                     .child(div().text_sm().child(message.clone()))
                     .child(
-                        h_flex().justify_end().child(
-                            Button::new("ok")
-                                .primary()
-                                .label("OK")
-                                .on_click(|_, window, cx| {
+                        h_flex()
+                            .gap_2()
+                            .justify_end()
+                            .child(Button::new("keep").label("Keep Running").on_click(
+                                |_, window, cx| {
                                     window.close_dialog(cx);
-                                }),
-                        ),
+                                },
+                            ))
+                            .child(Button::new("stop").danger().label("Stop & Quit").on_click(
+                                move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    stop.update(cx, |this, cx| this.stop_all_and_quit(window, cx))
+                                        .ok();
+                                },
+                            )),
                     ),
             )
         });
+    }
+
+    /// Cancel every run, on this connection and parked ones, and quit once
+    /// the last has ended — `render` watches for that, then goes through
+    /// [`Self::guard_quit`] again so unsaved edits are still asked about.
+    /// Waiting matters: the cancel reaches the server over a side connection,
+    /// and quitting first would drop it before it was sent.
+    fn stop_all_and_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tokens: Vec<postgres::CancelToken> = self
+            .tabs
+            .iter()
+            .chain(
+                self.workspaces
+                    .values()
+                    .flat_map(|workspace| &workspace.tabs),
+            )
+            .filter(|tab| tab.running)
+            .filter_map(|tab| tab.cancel.clone())
+            .collect();
+        let count = tokens.len();
+        for token in tokens {
+            Self::cancel_in_background(token, window, cx);
+        }
+        self.quit = super::QuitState::AfterStop;
+        self.set_status(
+            if count == 1 {
+                "Stopping the run before quitting…".to_string()
+            } else {
+                format!("Stopping {count} runs before quitting…")
+            },
+            cx,
+        );
+        cx.notify();
     }
 
     /// Ask for confirmation before quitting with unsaved edits. The

@@ -318,3 +318,38 @@ fn quit_refused_while_query_runs() {
 
     app.quit();
 }
+
+/// The refusal's Stop & Quit cancels the run and quits once it has ended,
+/// so the statement does not go on on the server after the app is gone.
+#[test]
+fn stop_and_quit_cancels_the_run() {
+    let Some(mut schema) = Schema::create("query::stop_and_quit_cancels_the_run") else {
+        return;
+    };
+    schema.execute("create table {schema}.t (n int)");
+    let script = format!(
+        "insert into {}.t select 1 from pg_sleep(60);",
+        schema.name()
+    );
+    let mut app = App::launch_with_database(&schema, &script);
+
+    app.press(&[Mod::Cmd], Key::Return);
+    let sleeping = |schema: &mut Schema| {
+        schema
+            .backends()
+            .iter()
+            .any(|(state, query)| state == "active" && query.contains("pg_sleep"))
+    };
+    app.wait_for("the statement running", harness::DB_TIMEOUT, |_| {
+        sleeping(&mut schema)
+    });
+
+    app.send_keys(&[Mod::Cmd], 'q');
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    app.click_text("the Stop & Quit button", |text| {
+        text.contains("Stop & Quit")
+    });
+    app.wait_for("the app quit", harness::DB_TIMEOUT, |app| !app.is_running());
+    assert!(!sleeping(&mut schema), "the statement outlived the app");
+    assert_eq!(schema.row_count("t"), 0, "the cancelled insert never lands");
+}
