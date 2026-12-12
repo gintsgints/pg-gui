@@ -263,16 +263,13 @@ fn ask(
         return Err("the model declined this request".to_string());
     }
 
-    let text: String = json["content"]
-        .as_array()
-        .map(|blocks| {
-            blocks
-                .iter()
-                .filter(|b| b["type"] == "text")
-                .filter_map(|b| b["text"].as_str())
-                .collect()
-        })
-        .unwrap_or_default();
+    let text: String = json["content"].as_array().map_or_default(|blocks| {
+        blocks
+            .iter()
+            .filter(|b| b["type"] == "text")
+            .filter_map(|b| b["text"].as_str())
+            .collect()
+    });
 
     if text.is_empty() && json["stop_reason"].as_str() == Some("max_tokens") {
         return Err("the answer hit the token limit before any text".to_string());

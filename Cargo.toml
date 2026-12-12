@@ -24,15 +24,14 @@ futures = "0.3.34"
 # gpui-component moved to the gpui-kit workspace (longbridge/gpui-kit), which
 # splits the editing engine into `gpui-base` and takes gpui from crates.io as
 # the `gpui-pre` family rather than the zed git tree. gpui and gpui_platform are
-# therefore the renamed crates.io packages, on the same 0.3 line gpui-kit's
-# workspace uses (it asks for 0.3.1, we set the floor at the 0.3.4 both land
-# on) so a single gpui resolves for the whole graph;
-# tree-sitter still lands on 0.26, in lockstep with the pgls fork's
-# `pg_gui_2` branch.
-gpui = { package = "gpui-pre", version = "0.3.9" }
+# therefore the renamed crates.io packages, at the version gpui-kit's
+# workspace pins (0.3.16, which needs Rust 1.100), so a single gpui resolves
+# for the whole graph; tree-sitter lands on 0.27, in lockstep with the pgls
+# fork's `pg_gui_3` branch (only one tree-sitter may link).
+gpui = { package = "gpui-pre", version = "0.3.16" }
 # gpui split the platform out into its own crate; `gpui_platform::application()`
 # replaces the old `Application::new()`. Features match gpui-kit's own.
-gpui_platform = { package = "gpui-pre-platform", version = "0.3.9", features = [
+gpui_platform = { package = "gpui-pre-platform", version = "0.3.16", features = [
     "font-kit",
     "x11",
     "wayland",
@@ -42,7 +41,7 @@ gpui_platform = { package = "gpui-pre-platform", version = "0.3.9", features = [
 # on the input (the clickable breakpoint gutter, `line_number_offset` for
 # body-relative routine numbering, and the vertical-selection column fix) plus
 # the `FlameGraph` chart the query-plan view draws.
-gpui-component = { git = "https://github.com/gintsgints/gpui-kit", branch = "my_fixes4", features = [
+gpui-component = { git = "https://github.com/gintsgints/gpui-kit", branch = "my_fixes5", features = [
     "tree-sitter-languages",
 ] }
 # The component icon bundle (the ~100 SVGs `IconName` names), from the same
@@ -51,25 +50,25 @@ gpui-component = { git = "https://github.com/gintsgints/gpui-kit", branch = "my_
 # editor's code-folding chevron, which gpui-component builds as an
 # `IconName::ChevronRight`/`ChevronDown` button in `set_editor_style` and which
 # an app cannot re-style from outside.
-gpui-kit-assets = { git = "https://github.com/gintsgints/gpui-kit", branch = "my_fixes4" }
+gpui-kit-assets = { git = "https://github.com/gintsgints/gpui-kit", branch = "my_fixes5" }
 # The editing/text engine gpui-component is built on, from the same workspace
 # and revision. Needed directly for `SelectableText` (plain text that joins the
 # window-level drag-select/copy the `Root` layer drives), which gpui-component
 # does not re-export; the Log view renders with it.
-gpui-base = { git = "https://github.com/gintsgints/gpui-kit", branch = "my_fixes4" }
+gpui-base = { git = "https://github.com/gintsgints/gpui-kit", branch = "my_fixes5" }
 # Must stay in lockstep with the lsp-types version gpui-component uses,
 # so our provider impls and its editor traits share the same types.
 lsp-types = "0.97"
 # The Postgres Language Server, embedded as a library (was: spawned
 # `postgrestools lsp-proxy` binary). Points at a fork so a modified server can
 # be used. `pgls_workspace` enables its `db` feature by default.
-pgls_analyse = { git = "https://github.com/gintsgints/postgres-language-server", branch = "pg_gui_2" }
-pgls_completions = { git = "https://github.com/gintsgints/postgres-language-server", branch = "pg_gui_2" }
-pgls_configuration = { git = "https://github.com/gintsgints/postgres-language-server", branch = "pg_gui_2" }
-pgls_diagnostics = { git = "https://github.com/gintsgints/postgres-language-server", branch = "pg_gui_2" }
-pgls_fs = { git = "https://github.com/gintsgints/postgres-language-server", branch = "pg_gui_2" }
-pgls_text_size = { git = "https://github.com/gintsgints/postgres-language-server", branch = "pg_gui_2" }
-pgls_workspace = { git = "https://github.com/gintsgints/postgres-language-server", branch = "pg_gui_2" }
+pgls_analyse = { git = "https://github.com/gintsgints/postgres-language-server", branch = "pg_gui_3" }
+pgls_completions = { git = "https://github.com/gintsgints/postgres-language-server", branch = "pg_gui_3" }
+pgls_configuration = { git = "https://github.com/gintsgints/postgres-language-server", branch = "pg_gui_3" }
+pgls_diagnostics = { git = "https://github.com/gintsgints/postgres-language-server", branch = "pg_gui_3" }
+pgls_fs = { git = "https://github.com/gintsgints/postgres-language-server", branch = "pg_gui_3" }
+pgls_text_size = { git = "https://github.com/gintsgints/postgres-language-server", branch = "pg_gui_3" }
+pgls_workspace = { git = "https://github.com/gintsgints/postgres-language-server", branch = "pg_gui_3" }
 # PL/pgSQL step debugger over EnterpriseDB's pldebugger (`pldbg_*` proxy API),
 # embedded as a library (its `debugger::DebugSession`) rather than spawned as a
 # DAP server binary — same "library not binary" approach as the pgls fork above.

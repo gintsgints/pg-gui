@@ -437,8 +437,7 @@ pub fn mermaid(model: &DataModel) -> String {
             };
             let note = notes
                 .get(&(table.oid, column.attnum))
-                .map(|notes| format!(" \"{}\"", notes.join(", ").replace('"', "'")))
-                .unwrap_or_default();
+                .map_or_default(|notes| format!(" \"{}\"", notes.join(", ").replace('"', "'")));
             let _ = writeln!(
                 out,
                 "        {} {}{keys}{note}",

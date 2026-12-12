@@ -29,9 +29,9 @@ use lsp_types::{
 
 use pgls_analyse::RuleCategories;
 use pgls_completions::CompletionItemKind as PgCompletionItemKind;
+use pgls_configuration::PartialConfiguration;
 use pgls_configuration::database::PartialDatabaseConfiguration;
 use pgls_configuration::format::{KeywordCase, PartialFormatConfiguration};
-use pgls_configuration::{PartialConfiguration, PartialTypecheckConfiguration};
 use pgls_diagnostics::{Diagnostic as _, PrintDescription, Severity};
 use pgls_fs::PgLSPath;
 use pgls_text_size::{TextRange, TextSize};
@@ -40,8 +40,8 @@ use pgls_workspace::features::diagnostics::PullFileDiagnosticsParams;
 use pgls_workspace::features::format::PullFileFormattingParams;
 use pgls_workspace::features::on_hover::OnHoverParams;
 use pgls_workspace::workspace::{
-    ChangeFileParams, CloseFileParams, GetFileContentParams, OpenFileParams, ProjectKey,
-    RegisterProjectFolderParams, UpdateSettingsParams,
+    ChangeFileParams, CloseFileParams, GetFileContentParams, InvalidateSnapshotParams,
+    OpenFileParams, ProjectKey, RegisterProjectFolderParams, SnapshotScope, UpdateSettingsParams,
 };
 use pgls_workspace::{Workspace, WorkspaceError};
 use tracing::{debug, info, trace, warn};
@@ -534,7 +534,13 @@ fn invalidate_schema(worker: &Worker, status: SchemaStatus) -> Option<SchemaStat
         return Some(status);
     }
     info!("schema cache invalidated");
-    if let Ok(Err(err)) = contain_panic(|| worker.workspace.invalidate_schema_cache(false)) {
+    if let Ok(Err(err)) = contain_panic(|| {
+        worker
+            .workspace
+            .invalidate_snapshot(InvalidateSnapshotParams {
+                scope: SnapshotScope::Connections,
+            })
+    }) {
         warn!("schema invalidation failed: {err}");
     }
     worker.schema.unbounded_send(SchemaStatus::Loading).ok()?;
@@ -582,6 +588,7 @@ fn probe_schema(worker: &Worker) -> SchemaStatus {
             return SchemaStatus::Offline;
         }
         let result = worker.workspace.get_completions(GetCompletionsParams {
+            generation: None,
             project_key: worker.project,
             path: worker.probe_path.clone(),
             position: to_text_size(PROBE_TEXT.len()),
@@ -658,6 +665,7 @@ fn apply_change(worker: &Worker, version: i32, content: String) {
 fn worker_completions(worker: &Worker, position: TextSize) -> CompletionOutcome {
     match contain_panic(|| {
         worker.workspace.get_completions(GetCompletionsParams {
+            generation: None,
             project_key: worker.project,
             path: worker.path.clone(),
             position,
@@ -703,7 +711,10 @@ fn log_completion_items(items: &[pgls_completions::CompletionItem]) {
             PgCompletionItemKind::Schema => schemas += 1,
             PgCompletionItemKind::Function => functions += 1,
             PgCompletionItemKind::Keyword => keywords += 1,
-            PgCompletionItemKind::Policy | PgCompletionItemKind::Role => other += 1,
+            PgCompletionItemKind::Parameter
+            | PgCompletionItemKind::Variable
+            | PgCompletionItemKind::Policy
+            | PgCompletionItemKind::Role => other += 1,
         }
     }
     debug!(
@@ -739,6 +750,7 @@ fn cursor_context(text: &str, position: TextSize) -> String {
 fn worker_hover(worker: &Worker, position: TextSize) -> HoverOutcome {
     match contain_panic(|| {
         worker.workspace.on_hover(OnHoverParams {
+            generation: None,
             project_key: worker.project,
             path: worker.path.clone(),
             position,
@@ -763,6 +775,7 @@ fn worker_hover(worker: &Worker, position: TextSize) -> HoverOutcome {
 
 fn pull_diagnostics(worker: &Worker) -> Vec<lsp_types::Diagnostic> {
     let content = match worker.workspace.get_file_content(GetFileContentParams {
+        generation: None,
         project_key: worker.project,
         path: worker.path.clone(),
     }) {
@@ -840,6 +853,7 @@ fn format_document(worker: &Worker, text: &str) -> Result<Option<String>> {
         worker
             .workspace
             .pull_file_formatting(PullFileFormattingParams {
+                generation: None,
                 project_key: worker.project,
                 path: worker.path.clone(),
                 range: None,
@@ -1127,6 +1141,8 @@ fn kind_label(kind: &PgCompletionItemKind) -> &'static str {
         PgCompletionItemKind::Table => "Table",
         PgCompletionItemKind::Function => "Function",
         PgCompletionItemKind::Column => "Column",
+        PgCompletionItemKind::Parameter => "Parameter",
+        PgCompletionItemKind::Variable => "Variable",
         PgCompletionItemKind::Schema => "Schema",
         PgCompletionItemKind::Policy => "Policy",
         PgCompletionItemKind::Role => "Role",
@@ -1141,6 +1157,9 @@ fn completion_kind(kind: &PgCompletionItemKind) -> lsp_types::CompletionItemKind
             lsp_types::CompletionItemKind::CLASS
         }
         PgCompletionItemKind::Column => lsp_types::CompletionItemKind::FIELD,
+        PgCompletionItemKind::Parameter | PgCompletionItemKind::Variable => {
+            lsp_types::CompletionItemKind::VARIABLE
+        }
         PgCompletionItemKind::Policy | PgCompletionItemKind::Role => {
             lsp_types::CompletionItemKind::CONSTANT
         }
@@ -1213,11 +1232,17 @@ fn build_configuration(
         .map_or_else(default_user, ToString::to_string);
     let password = db_ref
         .and_then(postgres::Config::get_password)
-        .map(|password| String::from_utf8_lossy(password).into_owned())
-        .unwrap_or_default();
+        .map_or_default(|password| String::from_utf8_lossy(password).into_owned());
     let database = db_ref
         .and_then(postgres::Config::get_dbname)
         .map_or_else(|| username.clone(), ToString::to_string);
+
+    // Unqualified names (typecheck, completions) resolve against this list,
+    // which defaults to just `public` and so flags tables the connection's
+    // real search_path (set per role or database) would find. Mirror the
+    // server's effective search path so diagnostics match query execution.
+    let search_path = crate::db::search_path(connection_string)
+        .map(|search_path| search_path.into_iter().collect());
 
     let mut config = PartialConfiguration::init();
     config.db = Some(PartialDatabaseConfiguration {
@@ -1228,6 +1253,7 @@ fn build_configuration(
         database: Some(database),
         conn_timeout_secs: Some(10),
         disable_connection: Some(db.is_none()),
+        search_path,
         ..PartialDatabaseConfiguration::default()
     });
     config.format = Some(PartialFormatConfiguration {
@@ -1236,16 +1262,6 @@ fn build_configuration(
         constant_case: Some(to_keyword_case(constant_case)),
         ..PartialFormatConfiguration::default()
     });
-    // Typecheck resolves unqualified table names against this list and
-    // defaults to just `public`, flagging tables that the connection's real
-    // search_path (e.g. set per role or database) would find. Mirror the
-    // server's effective search path so diagnostics match query execution.
-    if let Some(search_path) = crate::db::search_path(connection_string) {
-        config.typecheck = Some(PartialTypecheckConfiguration {
-            search_path: Some(search_path.into_iter().collect()),
-            ..PartialTypecheckConfiguration::default()
-        });
-    }
     config
 }
 
@@ -1255,10 +1271,7 @@ fn build_configuration(
 /// The password is the one field that never goes in the log.
 fn log_configuration(config: &PartialConfiguration, dir: &std::path::Path) {
     let db = config.db.as_ref();
-    let search_path = config
-        .typecheck
-        .as_ref()
-        .and_then(|typecheck| typecheck.search_path.as_ref());
+    let search_path = db.and_then(|db| db.search_path.as_ref());
     debug!(
         workspace = %dir.display(),
         host = db.and_then(|db| db.host.as_deref()).unwrap_or_default(),
@@ -1359,12 +1372,7 @@ mod tests {
         assert_eq!(db.password.as_deref(), Some("secret"));
         assert_eq!(db.database.as_deref(), Some("shop"));
         assert_eq!(db.disable_connection, Some(false));
-        assert!(
-            config
-                .typecheck
-                .and_then(|typecheck| typecheck.search_path)
-                .is_none()
-        );
+        assert!(db.search_path.is_none());
         let format = config.format.expect("format settings");
         assert!(matches!(format.keyword_case, Some(KeywordCase::Upper)));
         assert!(matches!(format.constant_case, Some(KeywordCase::Lower)));
@@ -1541,6 +1549,7 @@ mod tests {
             for position in 0..len {
                 let _ = contain_panic(|| {
                     workspace.on_hover(OnHoverParams {
+                        generation: None,
                         project_key: project,
                         path: path.clone(),
                         position: to_text_size(position),
@@ -1700,6 +1709,7 @@ mod tests {
         let path = client.inner.path.clone();
         let completions = on_worker_stack(move || {
             workspace.get_completions(GetCompletionsParams {
+                generation: None,
                 project_key: project,
                 path,
                 position: to_text_size("SELECT * FROM o".len()),

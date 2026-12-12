@@ -382,8 +382,7 @@ impl Session {
     pub fn take_notices(&mut self) -> Vec<String> {
         self.notices
             .lock()
-            .map(|mut notices| std::mem::take(&mut *notices))
-            .unwrap_or_default()
+            .map_or_default(|mut notices| std::mem::take(&mut *notices))
     }
 
     /// A token usable from another thread to cancel the query currently

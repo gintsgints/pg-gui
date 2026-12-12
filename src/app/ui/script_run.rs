@@ -112,7 +112,7 @@ impl PgGuiApp {
             ScriptStatus::Ok | ScriptStatus::Failed => format!("{} stmt", entry.statements),
             _ => String::new(),
         };
-        let elapsed = entry.elapsed().map(format_elapsed).unwrap_or_default();
+        let elapsed = entry.elapsed().map_or_default(format_elapsed);
         let selected = ix == run.selected;
         let (selected_bg, hover_bg) = (theme.list_active, theme.list_hover);
         h_flex()

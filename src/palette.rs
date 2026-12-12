@@ -199,8 +199,7 @@ fn match_files(files: &[Rc<FileEntry>], query: &str) -> Vec<Rc<FileEntry>> {
             let name = file
                 .path
                 .file_name()
-                .map(|name| name.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
+                .map_or_default(|name| name.to_string_lossy().to_lowercase());
             Some((!name.contains(&joined), path.len(), file.clone()))
         })
         .collect();

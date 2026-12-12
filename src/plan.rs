@@ -146,8 +146,7 @@ fn node(plan: &Value, analyze: bool) -> PlanNode {
     let children = plan
         .get("Plans")
         .and_then(Value::as_array)
-        .map(|plans| plans.iter().map(|plan| node(plan, analyze)).collect())
-        .unwrap_or_default();
+        .map_or_default(|plans| plans.iter().map(|plan| node(plan, analyze)).collect());
     PlanNode {
         label: SharedString::from(label(plan)),
         value: value.max(0.),

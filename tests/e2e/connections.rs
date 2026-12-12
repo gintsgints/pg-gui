@@ -20,28 +20,25 @@ const FIRST_SCRIPT: &str = "select 1 as on_first;";
 fn scripts(config: &Value) -> Vec<&str> {
     config["tabs"]
         .as_array()
-        .map(|tabs| tabs.iter().filter_map(|t| t["script"].as_str()).collect())
-        .unwrap_or_default()
+        .map_or_default(|tabs| tabs.iter().filter_map(|t| t["script"].as_str()).collect())
 }
 
 /// The scripts parked under the connection named `name`, in tab order.
 fn parked(config: &Value, name: &str) -> Vec<String> {
     config["parked_tabs"][name]["tabs"]
         .as_array()
-        .map(|tabs| {
+        .map_or_default(|tabs| {
             tabs.iter()
                 .filter_map(|t| t["script"].as_str().map(str::to_string))
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 /// Names of the saved connections, most recent first.
 fn recent_names(config: &Value) -> Vec<&str> {
     config["recent_connections"]
         .as_array()
-        .map(|c| c.iter().filter_map(|c| c["name"].as_str()).collect())
-        .unwrap_or_default()
+        .map_or_default(|c| c.iter().filter_map(|c| c["name"].as_str()).collect())
 }
 
 #[test]
