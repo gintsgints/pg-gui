@@ -745,20 +745,13 @@ impl PgGuiApp {
         self.apply_zoom(cx);
     }
 
-    /// Route the window's close button through the same unsaved-edits
-    /// confirmation as cmd-q: veto the close and prompt instead.
+    /// Route the window's close button through the same guard as cmd-q:
+    /// refused while SQL is running, confirmed with unsaved edits.
     fn install_close_guard(window: &mut Window, cx: &mut Context<Self>) {
         let weak_this = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             weak_this
-                .update(cx, |this, cx| {
-                    if this.has_unsaved_tabs() {
-                        this.prompt_quit(window, cx);
-                        false
-                    } else {
-                        true
-                    }
-                })
+                .update(cx, |this, cx| this.guard_quit(window, cx))
                 .unwrap_or(true)
         });
     }

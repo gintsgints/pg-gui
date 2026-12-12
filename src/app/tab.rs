@@ -877,13 +877,27 @@ impl PgGuiApp {
         });
     }
 
-    /// Quit, but confirm first when any tab has unsaved edits. cmd-q and
-    /// the window's close button both funnel here.
+    /// Quit, but refuse while any tab is running SQL and confirm first when
+    /// any tab has unsaved edits. cmd-q and the window's close button both
+    /// funnel here.
     pub fn request_quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
-        if self.has_unsaved_tabs() {
-            self.prompt_quit(window, cx);
-        } else {
+        if self.guard_quit(window, cx) {
             cx.quit();
+        }
+    }
+
+    /// Whether the app may quit right now. When it may not, says why: a
+    /// dialog refusing while work is running, else the unsaved-changes
+    /// confirmation (whose Quit button quits by itself).
+    pub(super) fn guard_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.has_running_tabs() {
+            self.prompt_quit_running(window, cx);
+            false
+        } else if self.has_unsaved_tabs() {
+            self.prompt_quit(window, cx);
+            false
+        } else {
+            true
         }
     }
 
@@ -891,15 +905,31 @@ impl PgGuiApp {
         !self.unsaved_tab_labels().is_empty()
     }
 
-    /// Labels of the tabs with unsaved edits, the active connection's first;
-    /// a parked one is named with its connection, since it is not on screen.
+    /// Whether any tab, on this connection or a parked one, has work in
+    /// flight on its session. Quitting would kill that work mid-statement,
+    /// so quit is refused until it ends or is cancelled.
+    pub fn has_running_tabs(&self) -> bool {
+        self.tabs.iter().any(|tab| tab.running)
+            || self
+                .workspaces
+                .values()
+                .any(|workspace| workspace.tabs.iter().any(|tab| tab.running))
+    }
+
+    /// Labels of the tabs with unsaved edits; see [`Self::tab_labels_where`].
     fn unsaved_tab_labels(&self) -> Vec<String> {
+        self.tab_labels_where(|tab| tab.dirty)
+    }
+
+    /// Labels of the tabs `pick` selects, the active connection's first; a
+    /// parked one is named with its connection, since it is not on screen.
+    fn tab_labels_where(&self, pick: impl Fn(&EditorTab) -> bool) -> Vec<String> {
         let mut labels: Vec<String> = (0..self.tabs.len())
-            .filter(|&ix| self.tabs[ix].dirty)
+            .filter(|&ix| pick(&self.tabs[ix]))
             .map(|ix| self.tab_label(ix))
             .collect();
         for (key, workspace) in &self.workspaces {
-            for tab in workspace.tabs.iter().filter(|tab| tab.dirty) {
+            for tab in workspace.tabs.iter().filter(|tab| pick(tab)) {
                 let name = tab
                     .path
                     .as_deref()
@@ -911,11 +941,48 @@ impl PgGuiApp {
         labels
     }
 
+    /// Refuse to quit while SQL is running, naming the tabs that run it.
+    /// There is deliberately no "quit anyway": the user stops each run first
+    /// (Cancel, or closing the tab), so nothing is cut off mid-statement.
+    fn prompt_quit_running(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let running = self.tab_labels_where(|tab| tab.running);
+        let message = if let [name] = running.as_slice() {
+            format!("“{name}” is still running SQL. Stop it before quitting.")
+        } else {
+            format!(
+                "{} tabs are still running SQL: {}. Stop them before quitting.",
+                running.len(),
+                running.join(", ")
+            )
+        };
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog.title("Still running").w(px(420.)).child(
+                v_flex()
+                    .gap_4()
+                    .pb_2()
+                    .child(div().text_sm().child(message.clone()))
+                    .child(
+                        h_flex().justify_end().child(
+                            Button::new("ok")
+                                .primary()
+                                .label("OK")
+                                .on_click(|_, window, cx| {
+                                    window.close_dialog(cx);
+                                }),
+                        ),
+                    ),
+            )
+        });
+    }
+
     /// Ask for confirmation before quitting with unsaved edits. The
     /// buffers themselves survive a quit (they're restored from
     /// config.json on the next launch); it's the tabs' files on disk that
     /// would be left stale.
-    pub(super) fn prompt_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn prompt_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_dialog(cx) {
             return;
         }

@@ -276,3 +276,45 @@ fn cancel_query_stops_running_statement() {
 
     app.quit();
 }
+
+/// cmd-q is refused while a statement runs — quitting would cut it off — and
+/// works again once the run is cancelled.
+#[test]
+fn quit_refused_while_query_runs() {
+    let Some(mut schema) = Schema::create("query::quit_refused_while_query_runs") else {
+        return;
+    };
+    let script = format!("select pg_sleep(60) as \"{}\";", schema.name());
+    let mut app = App::launch_with_database(&schema, &script);
+
+    app.press(&[Mod::Cmd], Key::Return);
+    let sleeping = |schema: &mut Schema| {
+        schema
+            .backends()
+            .iter()
+            .any(|(state, query)| state == "active" && query.contains("pg_sleep"))
+    };
+    app.wait_for("the statement running", harness::DB_TIMEOUT, |_| {
+        sleeping(&mut schema)
+    });
+
+    // Twice: the second press lands while the refusal dialog holds focus,
+    // where the app-wide fallback handles Quit instead of the app view.
+    app.send_keys(&[Mod::Cmd], 'q');
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    app.send_keys(&[Mod::Cmd], 'q');
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert!(app.is_running(), "cmd-q quit while a statement was running");
+    assert!(
+        sleeping(&mut schema),
+        "the statement still runs after cmd-q"
+    );
+
+    app.press(&[], Key::Escape);
+    app.click_menu("Session", "Cancel Query");
+    app.wait_for("the statement cancelled", harness::DB_TIMEOUT, |_| {
+        !sleeping(&mut schema)
+    });
+
+    app.quit();
+}

@@ -206,6 +206,17 @@ fn bind_keys(cx: &mut App) {
     ]);
 }
 
+/// Whether any window's app has a tab running SQL, which refuses a quit.
+fn sql_running(cx: &App) -> bool {
+    cx.windows().into_iter().any(|window| {
+        window
+            .downcast::<Root>()
+            .and_then(|root| root.read(cx).ok())
+            .and_then(|root| root.view().clone().downcast::<app::PgGuiApp>().ok())
+            .is_some_and(|app| app.read(cx).has_running_tabs())
+    })
+}
+
 fn main() {
     // First thing, so the instance check and everything after it can report.
     let log = logging::init();
@@ -273,8 +284,13 @@ fn main() {
         // Global handlers run only when nothing in the window handled the
         // action, so this is the fallback for when the app view (which
         // confirms unsaved edits first) isn't in the dispatch path, e.g.
-        // while a dialog holds focus.
-        cx.on_action(|_: &Quit, cx| cx.quit());
+        // while a dialog holds focus. Running SQL still refuses the quit
+        // there; the dialog already on screen is left alone.
+        cx.on_action(|_: &Quit, cx| {
+            if !sql_running(cx) {
+                cx.quit();
+            }
+        });
         cx.on_window_closed(|cx, _window_id| {
             if cx.windows().is_empty() {
                 cx.quit();

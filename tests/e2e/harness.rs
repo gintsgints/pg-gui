@@ -1523,6 +1523,11 @@ impl App {
             .is_ok_and(|status| status.success())
     }
 
+    /// Whether the app's process is still alive.
+    pub fn is_running(&mut self) -> bool {
+        self.child.try_wait().expect("poll pg-gui").is_none()
+    }
+
     /// Quit with cmd-q and wait for the process to exit.
     pub fn quit(mut self) -> ExitStatus {
         self.send_keys(&[Mod::Cmd], 'q');
