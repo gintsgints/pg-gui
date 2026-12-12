@@ -25,8 +25,8 @@ mod snippets;
 mod statement;
 
 use gpui::{
-    Action, App, AppContext as _, Bounds, KeyBinding, WindowBounds, WindowOptions, actions, px,
-    size,
+    Action, App, AppContext as _, Bounds, Global, KeyBinding, WeakEntity, WindowBounds,
+    WindowOptions, actions, px, size,
 };
 use gpui_component::{Root, Theme, ThemeRegistry, TitleBar};
 
@@ -206,15 +206,19 @@ fn bind_keys(cx: &mut App) {
     ]);
 }
 
-/// Whether any window's app has a tab running SQL, which refuses a quit.
+/// The window's app view, for the app-wide `Quit` fallback. Read through
+/// this rather than the window: an action is dispatched with its window
+/// leased out of the app, so the window handle cannot be read from a global
+/// listener and the check would always pass.
+struct MainView(WeakEntity<app::PgGuiApp>);
+
+impl Global for MainView {}
+
+/// Whether the app has a tab running SQL, which refuses a quit.
 fn sql_running(cx: &App) -> bool {
-    cx.windows().into_iter().any(|window| {
-        window
-            .downcast::<Root>()
-            .and_then(|root| root.read(cx).ok())
-            .and_then(|root| root.view().clone().downcast::<app::PgGuiApp>().ok())
-            .is_some_and(|app| app.read(cx).has_running_tabs())
-    })
+    cx.try_global::<MainView>()
+        .and_then(|view| view.0.upgrade())
+        .is_some_and(|view| view.read(cx).has_running_tabs())
 }
 
 fn main() {
@@ -312,6 +316,7 @@ fn main() {
         cx.spawn(async move |cx| {
             cx.open_window(options, |window, cx| {
                 let view = app::PgGuiApp::view(window, cx);
+                cx.set_global(MainView(view.downgrade()));
                 cx.new(|cx| Root::new(view, window, cx))
             })
             .await?;

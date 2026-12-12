@@ -284,7 +284,13 @@ fn quit_refused_while_query_runs() {
     let Some(mut schema) = Schema::create("query::quit_refused_while_query_runs") else {
         return;
     };
-    let script = format!("select pg_sleep(60) as \"{}\";", schema.name());
+    // Not a bare SELECT: that runs through a cursor, and its FETCH (where
+    // the sleep happens) does not name the schema `backends` matches on.
+    schema.execute("create table {schema}.t (n int)");
+    let script = format!(
+        "insert into {}.t select 1 from pg_sleep(60);",
+        schema.name()
+    );
     let mut app = App::launch_with_database(&schema, &script);
 
     app.press(&[Mod::Cmd], Key::Return);
