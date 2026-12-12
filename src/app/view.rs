@@ -32,7 +32,7 @@ const COMMANDS: &[(&str, &str)] = &[
         "Run, always asking for the $n parameter values",
     ),
     (
-        "cmd-shift-enter",
+        "cmd-shift-enter / ctrl-shift-enter",
         "Run the scripts selected in the files panel",
     ),
     (
@@ -56,7 +56,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("cmd-t", "New script tab"),
     ("cmd-w", "Close the tab"),
     ("ctrl-tab / ctrl-shift-tab", "Next / previous tab"),
-    ("cmd-o", "Open a SQL script"),
+    ("cmd-o", "Open a file"),
     ("cmd-1", "Show or hide the database browser"),
     ("cmd-b / cmd-2", "Show or hide the files panel"),
     ("cmd-3", "Show or hide the results panel"),
@@ -122,7 +122,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("ctrl-t", "New script tab"),
     ("ctrl-w", "Close the tab"),
     ("ctrl-tab / ctrl-shift-tab", "Next / previous tab"),
-    ("ctrl-o", "Open a SQL script"),
+    ("ctrl-o", "Open a file"),
     ("ctrl-1", "Show or hide the database browser"),
     ("ctrl-b / ctrl-2", "Show or hide the files panel"),
     ("ctrl-3", "Show or hide the results panel"),
