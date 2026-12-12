@@ -77,7 +77,7 @@ postgres = "0.19"
 # Native file-open dialog with a controllable start directory; gpui's
 # `prompt_for_paths` can't set one (its Save panel counterpart can, so the
 # save/export dialogs stay on gpui).
-rfd = "0.17"
+rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Diagnostics. gpui-component and gpui-base report through `tracing`, gpui
