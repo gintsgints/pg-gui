@@ -67,6 +67,7 @@ pgls_completions = { git = "https://github.com/gintsgints/postgres-language-serv
 pgls_configuration = { git = "https://github.com/gintsgints/postgres-language-server", branch = "pg_gui_3" }
 pgls_diagnostics = { git = "https://github.com/gintsgints/postgres-language-server", branch = "pg_gui_3" }
 pgls_fs = { git = "https://github.com/gintsgints/postgres-language-server", branch = "pg_gui_3" }
+pgls_query = { git = "https://github.com/gintsgints/postgres-language-server", branch = "pg_gui_3" }
 pgls_text_size = { git = "https://github.com/gintsgints/postgres-language-server", branch = "pg_gui_3" }
 pgls_workspace = { git = "https://github.com/gintsgints/postgres-language-server", branch = "pg_gui_3" }
 # PL/pgSQL step debugger over EnterpriseDB's pldebugger (`pldbg_*` proxy API),

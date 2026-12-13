@@ -2,7 +2,8 @@
 
 use gpui::{
     AnyElement, Context, HighlightStyle, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    px,
 };
 use gpui_base::SelectableText;
 use gpui_component::{
@@ -383,11 +384,12 @@ impl PgGuiApp {
             .format(move |value| unit.format(value).into())
             .focus(focus)
             .row_height(cx.theme().mono_font_size + px(8.))
-            .on_click(cx.listener(|this, path: &FlamePath, _, cx| {
+            .on_click(cx.listener(|this, path: &FlamePath, window, cx| {
                 let active = this.active_tab;
                 if let Some(tab) = this.tabs.get_mut(active) {
                     tab.result.plan_focus = Some(path.clone());
                 }
+                this.reveal_plan_source(path, window, cx);
                 cx.notify();
             }));
         let height = chart.height(plan.depth);
@@ -397,6 +399,52 @@ impl PgGuiApp {
             .min_h(px(0.))
             .overflow_y_scroll()
             .child(div().w_full().h(height).child(chart))
+    }
+
+    /// Select, in the editor, the part of the explained statement the clicked
+    /// frame stands for (issue #41). The statement is looked up in the buffer
+    /// rather than remembered by offset, so edits elsewhere do not misplace
+    /// it; of several copies, the one nearest the cursor wins.
+    fn reveal_plan_source(
+        &mut self,
+        path: &FlamePath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let Some(plan) = tab.result.plan.as_ref() else {
+            return;
+        };
+        let mut level = plan.roots.as_slice();
+        let mut node = None;
+        for &ix in path.indices() {
+            let Some(found) = usize::try_from(ix).ok().and_then(|ix| level.get(ix)) else {
+                return;
+            };
+            level = &found.children;
+            node = Some(found);
+        }
+        let Some(span) = node.and_then(|node| node.source.clone()) else {
+            self.set_status("No part of the statement matches this plan node", cx);
+            return;
+        };
+        let sql = plan.sql.clone();
+        let found = tab.editor.clone().update(cx, |state, cx| {
+            let text = state.value();
+            let cursor = state.cursor();
+            let base = text
+                .match_indices(sql.as_str())
+                .map(|(at, _)| at)
+                .min_by_key(|at| at.abs_diff(cursor))?;
+            state.set_selected_range(base + span.start..base + span.end, cx);
+            state.focus(window, cx);
+            Some(())
+        });
+        if found.is_none() {
+            self.set_status("The explained statement is no longer in the editor", cx);
+        }
     }
 
     /// The plan view's bottom row: the switches back to the table and the log,

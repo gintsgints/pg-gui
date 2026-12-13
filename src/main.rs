@@ -19,6 +19,7 @@ mod lsp;
 mod palette;
 mod params;
 mod plan;
+mod plan_source;
 mod results;
 mod schema_diff;
 mod snippets;

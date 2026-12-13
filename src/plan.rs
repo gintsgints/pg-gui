@@ -14,6 +14,7 @@
 //! than the frame it sits under, which is the truth about the numbers.
 
 use std::fmt::Write as _;
+use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::SharedString;
@@ -26,6 +27,9 @@ pub struct PlanNode {
     pub label: SharedString,
     /// The node's inclusive measure, in the plan's [`Unit`].
     pub value: f64,
+    /// The part of the explained statement this node most likely stands for,
+    /// as a byte range into [`Plan::sql`] ([`crate::plan_source`]).
+    pub source: Option<Range<usize>>,
     pub children: Vec<PlanNode>,
 }
 
@@ -77,6 +81,9 @@ pub struct Plan {
     pub summary: String,
     /// The statement the plan is of, collapsed onto one line for the header.
     pub statement: SharedString,
+    /// The statement as explained, verbatim: what [`PlanNode::source`]
+    /// indexes, and what clicking a frame looks for in the editor.
+    pub sql: String,
     /// Whether this came from `EXPLAIN (ANALYZE)`.
     pub analyze: bool,
 }
@@ -94,6 +101,7 @@ pub fn parse(json: &str, analyze: bool, statement: &str) -> Result<Plan, String>
         .as_array()
         .ok_or_else(|| "plan is not a JSON array".to_string())?;
 
+    let locator = crate::plan_source::Locator::new(statement);
     let mut roots = Vec::new();
     let mut planning = None;
     let mut execution = None;
@@ -101,7 +109,11 @@ pub fn parse(json: &str, analyze: bool, statement: &str) -> Result<Plan, String>
         let Some(plan) = entry.get("Plan") else {
             continue;
         };
-        roots.push(node(plan, analyze));
+        let mut sources = locator
+            .as_ref()
+            .map_or_default(|locator| locator.locate(plan))
+            .into_iter();
+        roots.push(node(plan, analyze, &mut sources));
         planning = planning.or_else(|| number(entry, "Planning Time"));
         execution = execution.or_else(|| number(entry, "Execution Time"));
     }
@@ -131,25 +143,40 @@ pub fn parse(json: &str, analyze: bool, statement: &str) -> Result<Plan, String>
         nodes,
         summary,
         statement: SharedString::from(one_line(statement)),
+        sql: statement.to_string(),
         analyze,
     })
 }
 
 /// Build one node and its subtree.
-fn node(plan: &Value, analyze: bool) -> PlanNode {
+/// `sources` yields each node's [`PlanNode::source`] in the pre-order this
+/// builds them in ([`crate::plan_source::Locator::locate`]); it is empty when
+/// the statement did not parse.
+fn node(
+    plan: &Value,
+    analyze: bool,
+    sources: &mut impl Iterator<Item = Option<Range<usize>>>,
+) -> PlanNode {
     let value = if analyze {
         let loops = number(plan, "Actual Loops").unwrap_or(1.).max(1.);
         number(plan, "Actual Total Time").unwrap_or(0.) * loops
     } else {
         number(plan, "Total Cost").unwrap_or(0.)
     };
+    let source = sources.next().flatten();
     let children = plan
         .get("Plans")
         .and_then(Value::as_array)
-        .map_or_default(|plans| plans.iter().map(|plan| node(plan, analyze)).collect());
+        .map_or_default(|plans| {
+            plans
+                .iter()
+                .map(|plan| node(plan, analyze, sources))
+                .collect()
+        });
     PlanNode {
         label: SharedString::from(label(plan)),
         value: value.max(0.),
+        source,
         children,
     }
 }
