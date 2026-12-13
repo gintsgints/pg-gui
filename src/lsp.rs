@@ -32,6 +32,7 @@ use pgls_completions::CompletionItemKind as PgCompletionItemKind;
 use pgls_configuration::PartialConfiguration;
 use pgls_configuration::database::PartialDatabaseConfiguration;
 use pgls_configuration::format::{KeywordCase, PartialFormatConfiguration};
+use pgls_configuration::migrations::{MigrationTransactionMode, PartialMigrationsConfiguration};
 use pgls_diagnostics::{Diagnostic as _, PrintDescription, Severity};
 use pgls_fs::PgLSPath;
 use pgls_text_size::{TextRange, TextSize};
@@ -1206,7 +1207,7 @@ fn workspace_dir() -> Result<std::path::PathBuf> {
 }
 
 /// Build the workspace configuration: database credentials (so completions are
-/// schema-aware) and the formatter casing options. The connection string is
+/// schema-aware), the formatter casing options, and the transaction mode. The connection string is
 /// decomposed into individual fields; when it does not parse, the connection is
 /// disabled and the workspace still parses and lints.
 fn build_configuration(
@@ -1261,6 +1262,17 @@ fn build_configuration(
         keyword_case: Some(to_keyword_case(keyword_case)),
         constant_case: Some(to_keyword_case(constant_case)),
         ..PartialFormatConfiguration::default()
+    });
+    // pg-gui sends a tab's statements one at a time, each committing on its
+    // own outside `BEGIN`…`COMMIT` (`db::Session::run_bound`), the way psql
+    // runs a file. Left at its default, the server assumes a file with more
+    // than one statement is a migration a tool runs in one transaction and
+    // flags every `CONCURRENTLY` in it. Explicit transaction blocks and
+    // function bodies are still checked; a tab with autocommit off is not,
+    // since this setting is one for the whole workspace.
+    config.migrations = Some(PartialMigrationsConfiguration {
+        transaction_mode: Some(MigrationTransactionMode::Autocommit),
+        ..PartialMigrationsConfiguration::default()
     });
     config
 }
@@ -1376,6 +1388,11 @@ mod tests {
         let format = config.format.expect("format settings");
         assert!(matches!(format.keyword_case, Some(KeywordCase::Upper)));
         assert!(matches!(format.constant_case, Some(KeywordCase::Lower)));
+        let migrations = config.migrations.expect("migration settings");
+        assert_eq!(
+            migrations.transaction_mode,
+            Some(super::MigrationTransactionMode::Autocommit)
+        );
     }
 
     #[test]
@@ -1749,6 +1766,51 @@ mod tests {
         );
 
         client.shutdown();
+    }
+
+    /// The diagnostics the worker publishes for `text` once they settle: the
+    /// last batch seen over a few seconds, since they arrive on a debounce.
+    fn settled_diagnostics(text: &str) -> Vec<lsp_types::Diagnostic> {
+        // No database: the lint rules still run, and nothing is reached.
+        let (client, mut diagnostics, _schema) = Client::start(
+            "not a connection string",
+            "select 1;\n",
+            CaseStyle::Lower,
+            CaseStyle::Lower,
+        )
+        .expect("client starts");
+        client.document_changed(text.to_string());
+        let mut last = Vec::new();
+        for _ in 0..40 {
+            match diagnostics.try_recv() {
+                Ok(batch) => last = batch,
+                Err(err) if err.is_closed() => break,
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+        client.shutdown();
+        last
+    }
+
+    fn flags_transaction_block(diagnostics: &[lsp_types::Diagnostic]) -> bool {
+        diagnostics
+            .iter()
+            .any(|d| format!("{:?}", d.code).contains("banConcurrentIndexCreationInTransaction"))
+    }
+
+    /// Issue #44: pg-gui runs each statement on its own, so `CONCURRENTLY`
+    /// in a tab with other statements is fine — but inside an explicit
+    /// `BEGIN`…`COMMIT` it still fails, and is still reported.
+    #[test]
+    fn concurrently_is_flagged_only_inside_an_explicit_transaction() {
+        let loose = settled_diagnostics(
+            "select 1;\nreindex index concurrently idx_order_events_order_id;\n",
+        );
+        assert!(!flags_transaction_block(&loose), "{loose:?}");
+        let wrapped = settled_diagnostics(
+            "begin;\nreindex index concurrently idx_order_events_order_id;\ncommit;\n",
+        );
+        assert!(flags_transaction_block(&wrapped), "{wrapped:?}");
     }
 
     /// Parameterized statements (`docs/params/DESIGN.md` §11): an untyped
