@@ -759,12 +759,22 @@ impl PgGuiApp {
 
     /// Route the window's close button through the same guard as cmd-q:
     /// refused while SQL is running, confirmed with unsaved edits.
+    ///
+    /// When the guard lets it through, the app quits *instead of* the window
+    /// closing, exactly as cmd-q does. Letting the window close first would
+    /// release this view before the quit — dropping its `on_app_quit` hook
+    /// (config flush, LSP shutdown) — and macOS's resign-key notification
+    /// for the already-removed window would log "window not found".
     fn install_close_guard(window: &mut Window, cx: &mut Context<Self>) {
         let weak_this = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
-            weak_this
+            let may_quit = weak_this
                 .update(cx, |this, cx| this.guard_quit(window, cx))
-                .unwrap_or(true)
+                .unwrap_or(true);
+            if may_quit {
+                cx.quit();
+            }
+            false
         });
     }
 
