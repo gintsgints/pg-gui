@@ -97,6 +97,50 @@ fn panel_shortcuts_toggle_panels() {
 }
 
 #[test]
+fn maximize_hides_panels_and_restores_layout() {
+    let mut app = App::launch();
+    let not_maximized = |c: &Value| c["maximized"].is_null();
+    let flags = |c: &Value| {
+        [
+            "db_panel_visible",
+            "files_panel_visible",
+            "results_panel_visible",
+        ]
+        .map(|field| c[field].as_bool().unwrap_or(true))
+    };
+    let before = flags(&app.config());
+
+    // The menu entry maximizes, check-marks itself, and leaves the panels'
+    // own flags alone so restoring can bring them back.
+    app.click_menu("View", "Maximize Results");
+    let c = app.wait_for_config("View ▸ Maximize Results", |c| c["maximized"] == "results");
+    assert_eq!(flags(&c), before);
+    assert!(app.menu_checked("View", "Maximize Results"));
+    assert!(!app.menu_checked("View", "Maximize Editor"));
+
+    // cmd-shift-m restores whatever is maximized.
+    app.send_keys(&[Mod::Cmd, Mod::Shift], 'm');
+    let c = app.wait_for_config("cmd-shift-m to restore", not_maximized);
+    assert_eq!(flags(&c), before);
+    assert!(!app.menu_checked("View", "Maximize Results"));
+
+    // With the editor focused (as it is on launch) it maximizes the editor.
+    app.send_keys(&[Mod::Cmd, Mod::Shift], 'm');
+    app.wait_for_config("cmd-shift-m to maximize the editor", |c| {
+        c["maximized"] == "editor"
+    });
+    assert!(app.menu_checked("View", "Maximize Editor"));
+
+    // A panel toggle restores first; a panel the maximize was hiding comes
+    // back rather than being switched off.
+    app.send_keys(&[Mod::Cmd], '1');
+    let c = app.wait_for_config("cmd-1 to restore", not_maximized);
+    assert_eq!(flags(&c), before);
+
+    app.quit();
+}
+
+#[test]
 fn format_on_save_menu_toggles_check_mark() {
     let mut app = App::launch();
     assert!(app.menu_checked("Edit", "Format on Save"));

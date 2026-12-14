@@ -22,11 +22,12 @@ use crate::snippets::{Library, Snippet};
 use crate::{
     AiComplete, CancelQuery, CloseTab, Commit, CompareSchemas, CopyConnection, DebugContinue,
     DebugStepInto, DebugStepOver, DebugStop, EditConnection, ExplainAnalyze, ExplainPlan,
-    ExportCsv, ExportInserts, FormatScript, NewConnection, NewFile, NextDiagnostic, NextTab,
-    OpenConfig, OpenFile, OpenFolder, OpenGitHub, PrevDiagnostic, PrevTab, Quit, RefreshDbTree,
-    Rollback, RunQuery, RunScripts, RunWithParameters, SaveFile, SetTheme, ShowHelp, StartDebug,
-    ToggleAutocommit, ToggleComment, ToggleDbPanel, ToggleFilesPanel, ToggleFormatOnSave,
-    ToggleResultsPanel, ZoomIn, ZoomOut, ZoomReset, config, file_tree,
+    ExportCsv, ExportInserts, FormatScript, MaximizeEditor, MaximizeResults, NewConnection,
+    NewFile, NextDiagnostic, NextTab, OpenConfig, OpenFile, OpenFolder, OpenGitHub, PrevDiagnostic,
+    PrevTab, Quit, RefreshDbTree, Rollback, RunQuery, RunScripts, RunWithParameters, SaveFile,
+    SetTheme, ShowHelp, StartDebug, ToggleAutocommit, ToggleComment, ToggleDbPanel,
+    ToggleFilesPanel, ToggleFormatOnSave, ToggleMaximize, ToggleResultsPanel, ZoomIn, ZoomOut,
+    ZoomReset, config, file_tree,
 };
 
 /// Query prefix that lists snippets.
@@ -143,6 +144,9 @@ fn commands() -> Vec<Rc<Command>> {
         Command::new("View: Toggle Database Browser", ToggleDbPanel),
         Command::new("View: Toggle Files Panel", ToggleFilesPanel),
         Command::new("View: Toggle Results Panel", ToggleResultsPanel),
+        Command::new("View: Maximize Editor", MaximizeEditor),
+        Command::new("View: Maximize Results", MaximizeResults),
+        Command::new("View: Toggle Maximize", ToggleMaximize),
         Command::new("View: Refresh Database Browser", RefreshDbTree),
         Command::new("View: Zoom In", ZoomIn),
         Command::new("View: Zoom Out", ZoomOut),

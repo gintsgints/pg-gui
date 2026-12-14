@@ -7,7 +7,7 @@ use gpui::{
 };
 use gpui_base::SelectableText;
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     chart::{FlameGraph, FlamePath},
     h_flex,
@@ -16,6 +16,7 @@ use gpui_component::{
 };
 
 use crate::app::{BottomView, PgGuiApp};
+use crate::config::Maximized;
 use crate::plan;
 
 impl PgGuiApp {
@@ -38,6 +39,29 @@ impl PgGuiApp {
                     this.bottom_view = view;
                     cx.notify();
                 }
+            }))
+    }
+
+    /// The button at the end of every bottom view's footer that maximizes
+    /// the results panel over the whole window, drawn selected while it is
+    /// and restoring the layout when clicked again (cmd-shift-m).
+    pub(in crate::app) fn maximize_results_button(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let maximized = self.config.maximized == Some(Maximized::Results);
+        Button::new("bottom-maximize")
+            .outline()
+            .small()
+            .label("⤢")
+            .selected(maximized)
+            .tooltip(if maximized {
+                "Restore the layout"
+            } else {
+                "Maximize the results panel"
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_maximized(Maximized::Results, cx);
             }))
     }
 
@@ -164,7 +188,8 @@ impl PgGuiApp {
                         "Show log",
                         "bottom-view-log",
                         cx,
-                    )),
+                    ))
+                    .child(self.maximize_results_button(cx)),
             )
     }
 
@@ -299,7 +324,8 @@ impl PgGuiApp {
                         "Show data",
                         "bottom-view-data",
                         cx,
-                    )),
+                    ))
+                    .child(self.maximize_results_button(cx)),
             )
     }
 
@@ -444,6 +470,9 @@ impl PgGuiApp {
         });
         if found.is_none() {
             self.set_status("The explained statement is no longer in the editor", cx);
+        } else if self.config.maximized == Some(Maximized::Results) {
+            // The selection was made in an editor the maximize hides.
+            self.set_maximized(None, cx);
         }
     }
 
@@ -488,6 +517,7 @@ impl PgGuiApp {
                 "plan-view-log",
                 cx,
             ))
+            .child(self.maximize_results_button(cx))
     }
 
     /// "N rows selected" beside the row count while a multi-row selection

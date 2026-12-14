@@ -285,12 +285,31 @@ pub struct Config {
     /// divider is first dragged.
     #[serde(default)]
     pub db_panel_width: Option<f32>,
+    /// The pane maximized to fill the window (View ▸ Maximize Editor /
+    /// Maximize Results, cmd-shift-m), hiding every other panel without
+    /// changing their own visibility flags, so restoring brings back the
+    /// layout as it was. `None` while nothing is maximized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximized: Option<Maximized>,
     /// UI zoom factor (cmd +/-, cmd-0 to reset); 1.0 means 100%.
     #[serde(default = "default_zoom")]
     pub zoom: f32,
     /// Color theme, selected from the View ▸ Theme menu.
     #[serde(default)]
     pub theme: ThemeSelection,
+}
+
+/// A pane maximized to fill the window; stored in config.json as
+/// `"editor"` or `"results"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Maximized {
+    /// The editor with its tab bar; the bottom panel and both side panels
+    /// are hidden.
+    Editor,
+    /// The bottom panel (results, log, plan, model, debugger); the editor
+    /// and both side panels are hidden.
+    Results,
 }
 
 /// Which color theme the app uses; stored in config.json as `"light"`,
@@ -402,6 +421,7 @@ impl Default for Config {
             results_panel_visible: default_true(),
             db_panel_visible: default_true(),
             db_panel_width: None,
+            maximized: None,
             zoom: default_zoom(),
             theme: ThemeSelection::default(),
         }
@@ -575,6 +595,19 @@ mod tests {
         );
         assert_eq!(config.recent_connections[1].name, "Prod");
         assert_eq!(config.recent_connections[1].url, "postgres://b@remote/db");
+    }
+
+    #[test]
+    fn maximized_round_trips_and_is_omitted_when_none() {
+        let config: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.maximized, None);
+        let json = serde_json::to_value(&config).unwrap();
+        assert!(json.get("maximized").is_none());
+
+        let config: Config = serde_json::from_str(r#"{"maximized": "results"}"#).unwrap();
+        assert_eq!(config.maximized, Some(Maximized::Results));
+        let json = serde_json::to_value(&config).unwrap();
+        assert_eq!(json["maximized"], "results");
     }
 
     #[test]

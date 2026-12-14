@@ -13,12 +13,12 @@ use crate::app::{PgGuiApp, mask_credentials};
 use crate::{
     AiComplete, CancelQuery, CloseTab, Commit, CompareSchemas, Connect, CopyConnection,
     DebugContinue, DebugStepInto, DebugStepOver, DebugStop, EditConnection, ExplainAnalyze,
-    ExplainPlan, ExportCsv, ExportInserts, FormatScript, NewConnection, NewFile, NextDiagnostic,
-    NextTab, OpenCommands, OpenConfig, OpenFile, OpenFolder, OpenGitHub, OpenPalette,
-    OpenRecentFolder, OpenSnippets, PrevDiagnostic, PrevTab, Quit, RefreshDbTree, Rollback,
-    RunQuery, RunScripts, RunWithParameters, SaveFile, SetTheme, ShowHelp, StartDebug,
-    ToggleAutocommit, ToggleComment, ToggleDbPanel, ToggleFilesPanel, ToggleFormatOnSave,
-    ToggleResultsPanel, ZoomIn, ZoomOut, ZoomReset, config,
+    ExplainPlan, ExportCsv, ExportInserts, FormatScript, MaximizeEditor, MaximizeResults,
+    NewConnection, NewFile, NextDiagnostic, NextTab, OpenCommands, OpenConfig, OpenFile,
+    OpenFolder, OpenGitHub, OpenPalette, OpenRecentFolder, OpenSnippets, PrevDiagnostic, PrevTab,
+    Quit, RefreshDbTree, Rollback, RunQuery, RunScripts, RunWithParameters, SaveFile, SetTheme,
+    ShowHelp, StartDebug, ToggleAutocommit, ToggleComment, ToggleDbPanel, ToggleFilesPanel,
+    ToggleFormatOnSave, ToggleResultsPanel, ZoomIn, ZoomOut, ZoomReset, config,
 };
 
 /// Menu label for a recent folder: the path with the home directory
@@ -51,6 +51,24 @@ fn format_on_save_menu_item(format_on_save: bool) -> MenuItem {
         "Format on Save"
     };
     MenuItem::action(label, ToggleFormatOnSave)
+}
+
+/// A View ▸ Maximize entry, check-marked while `pane` is the maximized
+/// one — same trick (and same reason) as [`theme_menu_item`].
+fn maximize_menu_item(pane: config::Maximized, current: Option<config::Maximized>) -> MenuItem {
+    let label = match pane {
+        config::Maximized::Editor => "Maximize Editor",
+        config::Maximized::Results => "Maximize Results",
+    };
+    let label = if current == Some(pane) {
+        format!("✓ {label}")
+    } else {
+        label.to_string()
+    };
+    match pane {
+        config::Maximized::Editor => MenuItem::action(label, MaximizeEditor),
+        config::Maximized::Results => MenuItem::action(label, MaximizeResults),
+    }
 }
 
 /// The application menu bar. Every command lives here now that the toolbar
@@ -129,9 +147,10 @@ fn recent_folders_menu(recent_folders: &[PathBuf]) -> MenuItem {
     })
 }
 
-/// The View menu: the command palette, panel toggles, zoom and the theme
-/// submenu, its `theme` entry check-marked.
-fn view_menu(theme: config::ThemeSelection) -> Menu {
+/// The View menu: the command palette, panel toggles, the maximize
+/// entries (the `maximized` one check-marked), zoom and the theme submenu,
+/// its `theme` entry check-marked.
+fn view_menu(theme: config::ThemeSelection, maximized: Option<config::Maximized>) -> Menu {
     Menu {
         name: "View".into(),
         disabled: false,
@@ -142,6 +161,9 @@ fn view_menu(theme: config::ThemeSelection) -> Menu {
             MenuItem::action("Toggle Files Panel", ToggleFilesPanel),
             MenuItem::action("Toggle Results Panel", ToggleResultsPanel),
             MenuItem::action("Refresh Database Browser", RefreshDbTree),
+            MenuItem::separator(),
+            maximize_menu_item(config::Maximized::Editor, maximized),
+            maximize_menu_item(config::Maximized::Results, maximized),
             MenuItem::separator(),
             MenuItem::action("Zoom In", ZoomIn),
             MenuItem::action("Zoom Out", ZoomOut),
@@ -165,6 +187,7 @@ fn build_menus(
     recent_folders: &[PathBuf],
     theme: config::ThemeSelection,
     format_on_save: bool,
+    maximized: Option<config::Maximized>,
 ) -> Vec<Menu> {
     vec![
         Menu {
@@ -234,7 +257,7 @@ fn build_menus(
                 MenuItem::action("Stop", DebugStop),
             ],
         },
-        view_menu(theme),
+        view_menu(theme, maximized),
         Menu {
             name: "About".into(),
             disabled: false,
@@ -255,6 +278,7 @@ impl PgGuiApp {
             &self.config.recent_folders,
             self.config.theme,
             self.config.format_on_save,
+            self.config.maximized,
         ));
         // Feed the same menus to the in-window bar (Linux/Windows) and rebuild
         // it; macOS renders the native bar from `set_menus` alone.
@@ -265,6 +289,7 @@ impl PgGuiApp {
                 &self.config.recent_folders,
                 self.config.theme,
                 self.config.format_on_save,
+                self.config.maximized,
             )
             .into_iter()
             .map(gpui::Menu::owned)

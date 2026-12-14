@@ -240,6 +240,12 @@ impl PgGuiApp {
             terminated: false,
             busy: true,
         });
+        // The debug panel replaces the results panel, which a maximized
+        // editor hides; a maximized results panel stays, since it is the
+        // debug panel that fills the window then.
+        if self.config.maximized == Some(crate::config::Maximized::Editor) {
+            self.set_maximized(None, cx);
+        }
         self.set_status("Debug session started", cx);
         cx.notify();
         cx.spawn(async move |this, cx| {

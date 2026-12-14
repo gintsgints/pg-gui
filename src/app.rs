@@ -407,6 +407,8 @@ pub struct PgGuiApp {
     /// its own, possibly empty, selection) or the results grid; focusing this
     /// on mouse-down lets cmd-c reach `Root`'s window-selection copy instead.
     log_focus: FocusHandle,
+    /// Where focus goes when the maximized pane changes (and on launch).
+    maximize_focus: view::MaximizeFocus,
     /// Selection participant the Log view's text registers under.
     log_selection: TextSelectionHandle,
     /// Split state of the editor/results panels; the editor height is
@@ -642,10 +644,6 @@ impl PgGuiApp {
 
         let (connections, connections_sub) = Self::build_connection_combo(&config, window, cx);
 
-        tabs[config.active_tab]
-            .editor
-            .update(cx, |state, cx| state.focus(window, cx));
-
         // The log's selection participant. `SelectableText` alone repaints
         // only on its own frames, so a drag would show the selection just on
         // release; refreshing the window on every change makes it follow the
@@ -695,6 +693,7 @@ impl PgGuiApp {
             conn_log: VecDeque::new(),
             log_scroll: ScrollHandle::new(),
             log_focus: cx.focus_handle(),
+            maximize_focus: view::MaximizeFocus::new(cx),
             log_selection,
             resizable_state,
             sidebar_state,
@@ -1664,6 +1663,9 @@ impl PgGuiApp {
 
 impl Render for PgGuiApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.maximize_focus.pending) {
+            self.focus_maximized_pane(window, cx);
+        }
         // The picker's marks follow work on parked connections, which ends
         // from callbacks that have no window to rebuild the items with.
         if self.connection_marks() != self.combo_marks {
@@ -1721,6 +1723,9 @@ impl Render for PgGuiApp {
             .on_action(cx.listener(Self::open_recent_folder))
             .on_action(cx.listener(Self::toggle_files_panel))
             .on_action(cx.listener(Self::toggle_results_panel))
+            .on_action(cx.listener(Self::toggle_maximize))
+            .on_action(cx.listener(Self::maximize_editor))
+            .on_action(cx.listener(Self::maximize_results))
             .on_action(cx.listener(Self::toggle_db_panel))
             .on_action(cx.listener(Self::refresh_db_tree))
             .on_action(cx.listener(Self::save_file))

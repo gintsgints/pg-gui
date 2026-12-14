@@ -10,7 +10,7 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, TitleBar,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, TitleBar,
     button::{Button, ButtonVariants as _},
     combobox::Combobox,
     h_flex,
@@ -21,6 +21,7 @@ use gpui_component::{
 };
 
 use crate::app::{Activity, Outcome, PgGuiApp, format_elapsed};
+use crate::config::Maximized;
 
 /// Scroll and overflow state of the tab bar's strip of script tabs.
 #[derive(Default)]
@@ -420,6 +421,23 @@ impl PgGuiApp {
                 this.new_file(&NewFile, window, cx);
             }));
 
+        // Maximize the editor over the whole window (cmd-shift-m); drawn
+        // selected while it is, and restoring the layout when clicked again.
+        let editor_maximized = self.config.maximized == Some(Maximized::Editor);
+        let maximize_btn = Button::new("editor-maximize")
+            .ghost()
+            .small()
+            .label("⤢")
+            .selected(editor_maximized)
+            .tooltip(if editor_maximized {
+                "Restore the layout"
+            } else {
+                "Maximize the editor"
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_maximized(Maximized::Editor, cx);
+            }));
+
         // A run tab runs autocommitted on a session of its own, so the
         // transaction controls have nothing to act on there.
         let run_tab = self.active_is_run();
@@ -433,6 +451,7 @@ impl PgGuiApp {
             })
             .child(cancel_btn)
             .child(new_tab_btn)
+            .child(maximize_btn)
     }
 }
 

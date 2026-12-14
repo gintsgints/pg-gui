@@ -78,7 +78,8 @@ impl PgGuiApp {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.debug_stop(&DebugStop, window, cx);
                     })),
-            );
+            )
+            .child(self.maximize_results_button(cx));
         // The stepped source lives in the editor itself — the selection follows
         // each stop — so the panel only carries the state around it.
         let body = div()

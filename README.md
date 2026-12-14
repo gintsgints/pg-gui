@@ -52,6 +52,8 @@ A small desktop app for editing and executing PostgreSQL scripts, built with
 - **[Running scripts from the files panel](docs/features/run-scripts.md)** —
   `cmd-shift-enter` for a batch, in a run tab of its own, that stops at the
   first failure
+- **[Maximizing a pane](docs/features/maximize.md)** — `cmd-shift-m` fills
+  the window with the editor or the results panel, and restores the layout
 - **[Themes](docs/features/themes.md)** — Catppuccin Mocha and Latte, or
   follow the system
 - **[AI completion](docs/features/ai-completion.md)** (optional) — fix a
@@ -204,6 +206,7 @@ or `F1` (Linux) in the app to see this list in a dialog. On Linux, `cmd` is
 | `cmd-1` | Show or hide the database browser |
 | `cmd-b` / `cmd-2` | Show or hide the files panel |
 | `cmd-3` | Show or hide the results panel |
+| `cmd-shift-m` | Maximize the editor or the results panel (whichever has focus) / restore |
 | `cmd-c` (results grid) | Copy the selected cell, row or column |
 | `shift-click` / `cmd-click` (results grid) | Select a range of rows / toggle one row |
 | `cmd-a` (results grid) | Select every result row fetched so far (cmd-c then copies the column names too) |

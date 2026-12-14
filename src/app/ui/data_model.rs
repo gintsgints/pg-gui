@@ -354,6 +354,7 @@ impl PgGuiApp {
                 "model-view-log",
                 cx,
             ))
+            .child(self.maximize_results_button(cx))
     }
 }
 

@@ -1585,7 +1585,7 @@ const STATUS_BAR_HEIGHT: f64 = 28.;
 /// from the button's right edge; the inset reaches into an item's label
 /// from the button's middle. Measured from a capture at 100% zoom.
 const TAB_BAR_Y: f64 = 46.;
-const HIDDEN_TABS_FROM_RIGHT: f64 = 215.;
+const HIDDEN_TABS_FROM_RIGHT: f64 = 244.;
 const HIDDEN_TABS_MENU_INSET: f64 = 40.;
 const HIDDEN_TABS_FIRST_ITEM_Y: f64 = 79.;
 const HIDDEN_TABS_ITEM_HEIGHT: f64 = 27.;
