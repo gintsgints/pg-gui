@@ -4,8 +4,10 @@
 //! the Data Model dialog loads the foreign-key graph once and lets the user
 //! pick the direction, the depth and which tables to leave out first.
 
+mod picker;
+
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui::{
@@ -18,6 +20,7 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
+    list::{List, ListEvent, ListState},
     radio::{Radio, RadioGroup},
     v_flex,
 };
@@ -195,11 +198,11 @@ impl Diagram {
     /// This diagram with `model` — a superset of its own — drawn instead:
     /// the tables already drawn stay where they are, and the new ones go
     /// beside table `anchor`, to its left when it references them and to
-    /// its right when they reference it, like the first layout.
-    pub(in crate::app) fn grown(&self, model: DataModel, anchor: usize) -> Self {
+    /// its right when they reference it, like the first layout — or, with
+    /// no anchor (a table joined to nothing drawn), right of everything.
+    pub(in crate::app) fn grown(&self, model: DataModel, anchor: Option<usize>) -> Self {
         let view = self.view.borrow();
-        let anchor_oid = self.model.tables[anchor].oid;
-        let anchor_box = view.boxes[anchor];
+        let anchor = anchor.map(|ix| (self.model.tables[ix].oid, view.boxes[ix]));
         let mut boxes: Vec<Option<Rect>> = model
             .tables
             .iter()
@@ -215,21 +218,22 @@ impl Diagram {
             if boxes[ix].is_some() {
                 continue;
             }
-            let side = if self.graph.references(anchor_oid, table.oid) {
-                layout::Side::Left
-            } else {
-                layout::Side::Right
-            };
             let occupied: Vec<Rect> = boxes.iter().flatten().copied().collect();
-            boxes[ix] = Some(layout::place_beside(
-                anchor_box,
-                side,
-                layout::box_size(table, &self.metrics),
-                &occupied,
-                self.metrics.box_gap,
-            ));
+            let dimensions = layout::box_size(table, &self.metrics);
+            let gap = self.metrics.box_gap;
+            boxes[ix] = Some(match anchor {
+                Some((anchor_oid, anchor_box)) => {
+                    let side = if self.graph.references(anchor_oid, table.oid) {
+                        layout::Side::Left
+                    } else {
+                        layout::Side::Right
+                    };
+                    layout::place_beside(anchor_box, side, dimensions, &occupied, gap)
+                }
+                None => layout::place_apart(dimensions, &occupied, gap),
+            });
         }
-        Self::with_boxes(
+        let grown = Self::with_boxes(
             self.label.clone(),
             self.conn.clone(),
             self.graph.clone(),
@@ -238,7 +242,34 @@ impl Diagram {
             boxes.into_iter().flatten().collect(),
             view.viewport,
             false,
-        )
+        );
+        // The pane is the same one; keeping its bounds lets `reveal` pan
+        // before the next frame has measured it again.
+        grown.view.borrow_mut().pane = view.pane;
+        grown
+    }
+
+    /// The drawn table a new table `oid` goes beside: the first one a
+    /// foreign key joins it to, either way. `None` when it joins none.
+    pub(in crate::app) fn anchor_for(&self, oid: u32) -> Option<usize> {
+        self.model
+            .tables
+            .iter()
+            .position(|t| self.graph.neighbours(t.oid).contains(&oid))
+    }
+
+    /// Pan, keeping the zoom, until table `oid`'s box is in view.
+    pub(in crate::app) fn reveal(&self, oid: u32) {
+        let Some(ix) = self.model.tables.iter().position(|t| t.oid == oid) else {
+            return;
+        };
+        let mut view = self.view.borrow_mut();
+        let pane = (
+            f32::from(view.pane.size.width),
+            f32::from(view.pane.size.height),
+        );
+        let area = view.boxes[ix];
+        view.viewport.reveal(area, pane, self.metrics.box_gap);
     }
 
     /// The table whose box is under the pane point `at`, topmost first, and
@@ -769,14 +800,7 @@ impl PgGuiApp {
                         return;
                     }
                 };
-                let grown = Rc::new(old.grown(model, ix));
-                let slot = this
-                    .tabs
-                    .iter_mut()
-                    .filter_map(|tab| tab.result.model.as_mut())
-                    .find(|model| Rc::ptr_eq(model, &old));
-                if let Some(slot) = slot {
-                    *slot = grown;
+                if this.swap_diagram(&old, old.grown(model, Some(ix))) {
                     this.set_status(format!("Added {added} {tables} beside {name}"), cx);
                 }
                 cx.notify();
@@ -784,6 +808,213 @@ impl PgGuiApp {
             .ok();
         })
         .detach();
+    }
+
+    /// Put `grown` in place of `old` wherever `old` still is — the tab may
+    /// have moved on, or been parked with its connection, while `grown`
+    /// was read. Whether it was found.
+    fn swap_diagram(&mut self, old: &Rc<Diagram>, grown: Diagram) -> bool {
+        let slot = self
+            .tabs
+            .iter_mut()
+            .chain(self.workspaces.values_mut().flat_map(|w| w.tabs.iter_mut()))
+            .filter_map(|tab| tab.result.model.as_mut())
+            .find(|model| Rc::ptr_eq(model, old));
+        match slot {
+            Some(slot) => {
+                *slot = Rc::new(grown);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether the active tab holds a drawing read from the connection the
+    /// window is on — what Add to Data Model in the browser needs.
+    pub(in crate::app) fn has_active_diagram(&self) -> bool {
+        self.tabs
+            .get(self.active_tab)
+            .and_then(|tab| tab.result.model.as_ref())
+            .is_some_and(|diagram| diagram.conn == self.config.connection_string)
+    }
+
+    /// The drawing in the active tab, if it was read from the connection
+    /// the window is on — the one whose tables the browser lists and the
+    /// table picker offers. Otherwise reports why there is none.
+    pub(in crate::app) fn active_diagram(&mut self, cx: &mut Context<Self>) -> Option<Rc<Diagram>> {
+        let diagram = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|tab| tab.result.model.clone());
+        match diagram {
+            None => {
+                self.set_status("No data model in this tab — draw one first", cx);
+                None
+            }
+            Some(diagram) if diagram.conn != self.config.connection_string => {
+                self.set_status(
+                    "The data model in this tab was read from another connection",
+                    cx,
+                );
+                None
+            }
+            Some(diagram) => Some(diagram),
+        }
+    }
+
+    /// Add table `schema.table` to the active tab's drawing: beside a drawn
+    /// table a foreign key joins it to, else right of everything, panned
+    /// into view. A link-only table becomes a box of its own.
+    pub(in crate::app) fn add_to_diagram(
+        &mut self,
+        schema: String,
+        table: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(old) = self.active_diagram(cx) else {
+            return;
+        };
+        let name = format!("{schema}.{table}");
+        self.reveal_bottom_view(BottomView::Model, cx);
+        if let Some(drawn) = old
+            .model
+            .tables
+            .iter()
+            .find(|t| t.schema == schema && t.name == table)
+        {
+            old.reveal(drawn.oid);
+            self.set_status(format!("{name} is already drawn"), cx);
+            cx.notify();
+            return;
+        }
+        let drawn: Vec<u32> = old
+            .model
+            .tables
+            .iter()
+            .map(|t| t.oid)
+            .chain(old.model.links.iter().map(|l| l.oid))
+            .collect();
+        let links: HashSet<u32> = old.model.links.iter().map(|l| l.oid).collect();
+        let (graph, conn) = (old.graph.clone(), old.conn.clone());
+        self.set_status(format!("Adding {name}…"), cx);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let mut catalog = db::Catalog::connect(&conn)?;
+                    let oid = data_model::find_table(&mut catalog, &schema, &table)?;
+                    let mut oids = drawn;
+                    if !oids.contains(&oid) {
+                        oids.push(oid);
+                    }
+                    let mut links = links;
+                    let was_link = links.remove(&oid);
+                    let model = graph.model(&mut catalog, &oids, &links)?;
+                    Ok::<_, String>((oid, was_link, model))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                let (oid, was_link, model) = match result {
+                    Ok(loaded) => loaded,
+                    Err(err) => {
+                        this.set_status(format!("Adding {name} failed: {err}"), cx);
+                        return;
+                    }
+                };
+                let anchor = old.anchor_for(oid);
+                let grown = old.grown(model, anchor);
+                grown.reveal(oid);
+                if this.swap_diagram(&old, grown) {
+                    let place = match anchor {
+                        Some(ix) => format!(" beside {}", qualified_table(&old, ix)),
+                        None => " (no foreign key joins it to the drawing)".into(),
+                    };
+                    let what = if was_link { "Drew link-only" } else { "Added" };
+                    this.set_status(format!("{what} {name}{place}"), cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The Model view's "Add table…": read the connection's tables, then
+    /// offer them in a searchable list, those joined to the drawing first;
+    /// picking one adds it (`add_to_diagram`).
+    pub(in crate::app) fn show_table_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let Some(diagram) = self.active_diagram(cx) else {
+            return;
+        };
+        let mut joined: HashMap<u32, usize> = HashMap::new();
+        for oid in diagram.undrawn.iter().flatten() {
+            *joined.entry(*oid).or_default() += 1;
+        }
+        let drawn = picker::Drawn {
+            tables: diagram.model.tables.iter().map(|t| t.oid).collect(),
+            links: diagram.model.links.iter().map(|l| l.oid).collect(),
+            joined,
+        };
+        let conn = diagram.conn.clone();
+        self.set_status("Reading the tables…", cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let mut catalog = db::Catalog::connect(&conn)?;
+                    data_model::list_tables(&mut catalog)
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| match result {
+                Ok(tables) => {
+                    this.set_status("", cx);
+                    Self::open_table_picker(picker::sections(tables, &drawn), window, cx);
+                }
+                Err(err) => this.set_status(format!("Reading the tables failed: {err}"), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn open_table_picker(
+        sections: Vec<(SharedString, Vec<picker::Candidate>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let app = cx.weak_entity();
+        let list = cx.new(|cx| {
+            let delegate = picker::TablePicker::new(sections, move |pick, window, cx| {
+                window.close_dialog(cx);
+                let (schema, table) = (pick.schema.clone(), pick.name.clone());
+                app.update(cx, |this, cx| this.add_to_diagram(schema, table, cx))
+                    .ok();
+            });
+            ListState::new(delegate, window, cx).searchable(true)
+        });
+        cx.subscribe_in(&list, window, |_, _, event, window, cx| {
+            if matches!(event, ListEvent::Cancel) {
+                window.close_dialog(cx);
+            }
+        })
+        .detach();
+        let list_in_dialog = list.clone();
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog.title("Add Table to Data Model").w(px(520.)).child(
+                div()
+                    .h(px(400.))
+                    .child(List::new(&list_in_dialog).search_placeholder("Search tables…")),
+            )
+        });
+        list.update(cx, |state, cx| state.focus(window, cx));
     }
 
     /// Save `diagram`, as it is arranged now, to an SVG file the user picks.
@@ -1108,7 +1339,7 @@ mod tests {
                 ],
                 foreign_keys: keys,
             },
-            0,
+            Some(0),
         );
         let view = grown.view.borrow();
         assert_eq!(view.boxes[0], anchor);
@@ -1175,5 +1406,50 @@ mod tests {
         assert!(diagram.settle(pane));
         assert!(!diagram.view.borrow().fit_pending);
         assert!(!diagram.settle(pane));
+    }
+
+    #[test]
+    fn an_unjoined_table_goes_right_of_the_drawing_and_is_revealed() {
+        // orders (2) → customers (1); audit (7) is joined to neither.
+        let keys = vec![fk(2, 1)];
+        let model = DataModel {
+            links: Vec::new(),
+            tables: vec![table(2, "orders"), table(1, "customers")],
+            foreign_keys: keys.clone(),
+        };
+        let diagram = Diagram::new(
+            "app.orders".into(),
+            String::new(),
+            Graph::from_keys(2, keys.clone()),
+            model,
+            METRICS,
+        );
+        assert_eq!(diagram.anchor_for(7), None);
+        assert_eq!(diagram.anchor_for(1), Some(0));
+        let pane = Bounds::new(gpui::point(px(0.), px(0.)), gpui::size(px(200.), px(300.)));
+        diagram.settle(pane);
+        let before = diagram.view.borrow().boxes.clone();
+
+        let grown = diagram.grown(
+            DataModel {
+                links: Vec::new(),
+                tables: vec![table(2, "orders"), table(1, "customers"), table(7, "audit")],
+                foreign_keys: keys,
+            },
+            None,
+        );
+        grown.reveal(7);
+        let view = grown.view.borrow();
+        assert_eq!(view.boxes[..2], before[..]);
+        let right = before.iter().map(|b| b.x + b.w).fold(f32::MIN, f32::max);
+        let top = before.iter().map(|b| b.y).fold(f32::MAX, f32::min);
+        assert!(view.boxes[2].x > right);
+        assert!((view.boxes[2].y - top).abs() < f32::EPSILON);
+        // Panned so the new box ends inside the 200px-wide pane.
+        let (right_edge, _) = view
+            .viewport
+            .to_screen((view.boxes[2].x + view.boxes[2].w, 0.));
+        assert!(right_edge <= 200.);
+        assert!(grown.undrawn.iter().all(Vec::is_empty));
     }
 }

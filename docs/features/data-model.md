@@ -36,9 +36,31 @@ The model opens in the bottom panel as its own view, per tab like the
 - Click a table's header to open its definition.
 - A **+N** on a header means N neighbours are not drawn yet; click it to add
   them beside the table.
-- The footer has zoom −/+, **Fit**, **Reset layout**, **Copy as Mermaid** and
-  **Export SVG…**.
+- The footer has **Add table…**, zoom −/+, **Fit**, **Reset layout**, **Copy
+  as Mermaid** and **Export SVG…**.
 
 Lines end in a crow's foot on the many side; a line is solid when the key's
 columns are part of the child's primary key. Moved tables and the zoom last as
 long as the tab's drawing and are not saved.
+
+## Adding any table
+
+"+N" only follows foreign keys from a drawn table. Any other table of the
+connection can be added too:
+
+- **Add table…** in the Model view's footer lists the connection's tables
+  (system schemas and partitions left out) in a searchable list — those a
+  foreign key joins to the drawing first, each saying how many drawn tables
+  it joins, or that it is drawn as a link-only tag. Type to filter; every
+  word must occur in `schema.name`.
+- In the object browser, right-click a table and choose **Add to Data
+  Model**. It is disabled while the active tab has no drawing, or has one
+  read from another connection.
+
+A table a foreign key joins to the drawing goes beside the first drawn table
+it is joined to — left when that table references it, right when it
+references that table, as "+N" places them — and one joined to nothing goes
+to the right of everything, level with the top. The view pans just enough to
+show it, keeping the zoom. A link-only table added this way becomes a box of
+its own, with its columns. Adding a table that is already drawn only pans to
+it.

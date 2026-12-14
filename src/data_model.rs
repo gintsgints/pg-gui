@@ -135,16 +135,7 @@ pub fn load(
 impl Graph {
     /// The foreign-key graph, seeded at `schema.table`.
     pub fn load(catalog: &mut Catalog, schema: &str, table: &str) -> Result<Self, String> {
-        let seed = catalog
-            .scalar(&format!(
-                "SELECT c.oid FROM pg_catalog.pg_class c \
-                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE n.nspname = {schema} AND c.relname = {table} AND c.relkind IN ('r', 'p')",
-                schema = quote_literal(schema),
-                table = quote_literal(table),
-            ))?
-            .and_then(|oid| oid.parse().ok())
-            .ok_or_else(|| format!("table {schema}.{table} not found"))?;
+        let seed = find_table(catalog, schema, table)?;
         let foreign_keys = load_foreign_keys(catalog)?;
         let mut oids: Vec<u32> = foreign_keys
             .iter()
@@ -305,6 +296,52 @@ impl Graph {
             foreign_keys,
         })
     }
+}
+
+/// The oid of table `schema.table` — a plain or partitioned table, the
+/// kinds a data model draws.
+pub fn find_table(catalog: &mut Catalog, schema: &str, table: &str) -> Result<u32, String> {
+    catalog
+        .scalar(&format!(
+            "SELECT c.oid FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = {schema} AND c.relname = {table} AND c.relkind IN ('r', 'p')",
+            schema = quote_literal(schema),
+            table = quote_literal(table),
+        ))?
+        .and_then(|oid| oid.parse().ok())
+        .ok_or_else(|| format!("table {schema}.{table} not found"))
+}
+
+/// A table a drawing could add: its oid and qualified name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableRef {
+    pub oid: u32,
+    pub schema: String,
+    pub name: String,
+}
+
+/// Every table a data model could draw, ordered by schema and name: plain
+/// and partitioned tables outside the system schemas, partitions left out
+/// (a partitioned table draws as one box, as its keys do).
+pub fn list_tables(catalog: &mut Catalog) -> Result<Vec<TableRef>, String> {
+    Ok(catalog
+        .rows(
+            "SELECT c.oid, n.nspname, c.relname FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition \
+               AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') \
+               AND n.nspname NOT LIKE 'pg\\_temp\\_%' \
+               AND n.nspname NOT LIKE 'pg\\_toast\\_temp\\_%' \
+             ORDER BY n.nspname, c.relname",
+        )?
+        .iter()
+        .map(|row| TableRef {
+            oid: number(row, 0),
+            schema: text(row, 1),
+            name: text(row, 2),
+        })
+        .collect())
 }
 
 /// Every foreign key in the database. The copies Postgres makes of a
@@ -844,5 +881,23 @@ mod tests {
         let text = mermaid(&model);
         assert!(text.contains("customers ||..o{ orders"), "{text}");
         assert!(text.contains("orders ||..o{ order_events"), "{text}");
+    }
+
+    #[test]
+    #[ignore = "requires the docker Postgres on localhost:5433"]
+    fn embedded_docker_lists_tables_and_finds_one_by_name() {
+        let mut catalog = Catalog::connect("postgres://pgui:pgui@localhost:5433/pgui_test")
+            .expect("docker database");
+        let tables = list_tables(&mut catalog).expect("tables list");
+        let orders = tables
+            .iter()
+            .find(|t| t.schema == "app" && t.name == "orders")
+            .expect("app.orders listed");
+        assert!(tables.iter().all(|t| t.schema != "pg_catalog"));
+        assert_eq!(
+            find_table(&mut catalog, "app", "orders").expect("found"),
+            orders.oid
+        );
+        assert!(find_table(&mut catalog, "app", "no_such_table").is_err());
     }
 }

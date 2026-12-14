@@ -316,6 +316,16 @@ impl PgGuiApp {
                         window.refresh();
                     }),
                 )
+                .child(
+                    button(
+                        "model-add-table",
+                        "Add table…",
+                        "Add any table of this connection to the drawing",
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.show_table_picker(window, cx);
+                    })),
+                )
                 .child(button("model-fit", "Fit", "Show the whole model").on_click(
                     move |_, window, _| {
                         fit.fit();

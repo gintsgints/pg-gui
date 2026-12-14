@@ -209,6 +209,24 @@ pub fn place_beside(
     rect
 }
 
+/// A box of `dimensions` clear of everything `occupied`: a `gap` to the
+/// right of the rightmost box, level with the topmost — where a table
+/// joined to nothing drawn goes. At the origin when nothing is drawn.
+#[must_use]
+pub fn place_apart(dimensions: (f32, f32), occupied: &[Rect], gap: f32) -> Rect {
+    let (x, y) = occupied
+        .iter()
+        .map(|o| (o.x + o.w + gap, o.y))
+        .reduce(|(x, y), (ox, oy)| (x.max(ox), y.min(oy)))
+        .unwrap_or_default();
+    Rect {
+        x,
+        y,
+        w: dimensions.0,
+        h: dimensions.1,
+    }
+}
+
 /// Whether `a` and `b` come within `gap / 2` of each other.
 fn overlaps(a: Rect, b: Rect, gap: f32) -> bool {
     let margin = gap / 2.;
@@ -437,7 +455,30 @@ impl Viewport {
         self.pan = (at.0 - under.0 * zoom, at.1 - under.1 * zoom);
     }
 
-    /// The viewport that shows the diagram area `area` whole and centred in
+    /// Pan, at the same zoom, just far enough that the diagram area `area`
+    /// sits inside a `pane` with `margin` to spare — the left/top edge
+    /// winning when it is larger than the pane. Already in view, nothing
+    /// moves.
+    pub fn reveal(&mut self, area: Rect, pane: (f32, f32), margin: f32) {
+        if pane.0 <= 0. || pane.1 <= 0. {
+            return;
+        }
+        let (x0, y0) = self.to_screen((area.x, area.y));
+        let (x1, y1) = (x0 + area.w * self.zoom, y0 + area.h * self.zoom);
+        let shift = |lo: f32, hi: f32, size: f32| {
+            if lo < margin {
+                margin - lo
+            } else if hi > size - margin {
+                (size - margin - hi).max(margin - lo)
+            } else {
+                0.
+            }
+        };
+        self.pan.0 += shift(x0, x1, pane.0);
+        self.pan.1 += shift(y0, y1, pane.1);
+    }
+
+    /// The viewport that shows the diagram area `area` whole and centred in    /// The viewport that shows the diagram area `area` whole and centred in
     /// a `pane`, never enlarged past 1:1.
     #[must_use]
     pub fn fit(area: Rect, pane: (f32, f32)) -> Self {
@@ -765,6 +806,39 @@ mod tests {
         let taken = [anchor, rect(200., 90., 50., 100.)];
         let placed = place_beside(anchor, Side::Right, (50., 40.), &taken, 20.);
         assert_eq!(placed, rect(200., 210., 50., 40.));
+    }
+
+    #[test]
+    fn an_unjoined_box_goes_right_of_everything_level_with_the_top() {
+        let rect = |x, y, w, h| Rect { x, y, w, h };
+        let taken = [rect(0., 50., 80., 60.), rect(200., 120., 100., 40.)];
+        assert_eq!(
+            place_apart((50., 40.), &taken, 20.),
+            rect(320., 50., 50., 40.)
+        );
+        assert_eq!(place_apart((50., 40.), &[], 20.), rect(0., 0., 50., 40.));
+    }
+
+    #[test]
+    fn reveal_pans_just_enough_to_show_an_area() {
+        let area = Rect {
+            x: 500.,
+            y: 10.,
+            w: 100.,
+            h: 50.,
+        };
+        // Past the right edge: pan left until it clears the margin.
+        let mut view = Viewport::default();
+        view.reveal(area, (400., 300.), 20.);
+        assert_eq!(view.pan, (-220., 10.));
+        // Already in view: nothing moves.
+        let before = view;
+        view.reveal(area, (400., 300.), 20.);
+        assert_eq!(view, before);
+        // Wider than the pane: its left edge wins.
+        let mut view = Viewport::default();
+        view.reveal(Rect { w: 1000., ..area }, (400., 300.), 20.);
+        assert_eq!(view.pan.0, -480.);
     }
 
     #[test]

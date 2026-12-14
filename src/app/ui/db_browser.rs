@@ -227,8 +227,11 @@ impl PgGuiApp {
             return menu;
         }
         let menu = if node.kind == NodeKind::Table {
-            let (dialog, draw, copy) = (view.clone(), view.clone(), view.clone());
+            let (dialog, draw, copy, add) =
+                (view.clone(), view.clone(), view.clone(), view.clone());
             let (dialog_id, draw_id, copy_id) = (id.clone(), id.clone(), id.clone());
+            let (schema, table) = (node.schema.to_string(), node.object.to_string());
+            let can_add = view.read(cx).has_active_diagram();
             menu.item(
                 PopupMenuItem::new("Data Model\u{2026}").on_click(move |_, window, cx| {
                     dialog.update(cx, |this, cx| {
@@ -249,6 +252,16 @@ impl PgGuiApp {
                         this.quick_data_model(&copy_id, Output::Copy, cx);
                     });
                 }),
+            )
+            // Into the drawing in the active tab; disabled while there is
+            // none (or it was read from another connection).
+            .item(
+                PopupMenuItem::new("Add to Data Model")
+                    .disabled(!can_add)
+                    .on_click(move |_, _, cx| {
+                        let (schema, table) = (schema.clone(), table.clone());
+                        add.update(cx, |this, cx| this.add_to_diagram(schema, table, cx));
+                    }),
             )
             .separator()
         } else {
