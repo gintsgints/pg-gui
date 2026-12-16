@@ -1,0 +1,30 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "type": "lldb",
+            "request": "launch",
+            "name": "run pg-gui",
+            "cargo": {
+                "args": ["build", "--bin=pg-gui", "--package=pg-gui"],
+                "filter": { "name": "pg-gui", "kind": "bin" },
+                "cwd": "/Users/gintsp/Documents/projects/my_projects/gpui/pg-gui"
+            },
+            "args": [],
+            "cwd": "/Users/gintsp/Documents/projects/my_projects/gpui/pg-gui",
+            "env": { "PG_GUI_LOG": "warn,pg_gui=debug" }
+        },
+        {
+            "type": "lldb",
+            "request": "launch",
+            "name": "Debug unit tests",
+            "cargo": {
+                "args": ["test", "--no-run", "--bin=pg-gui", "--package=pg-gui"],
+                "filter": { "name": "pg-gui", "kind": "bin" },
+                "cwd": "/Users/gintsp/Documents/projects/my_projects/gpui/pg-gui"
+            },
+            "args": [],
+            "cwd": "/Users/gintsp/Documents/projects/my_projects/gpui/pg-gui"
+        }
+    ]
+}
