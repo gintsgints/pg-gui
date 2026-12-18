@@ -374,17 +374,6 @@ pub fn parse_logged(line: &str) -> Option<BTreeMap<u32, Logged>> {
                 },
                 after,
             )
-        } else if value_text
-            .get(..4)
-            .is_some_and(|w| w.eq_ignore_ascii_case("null"))
-        {
-            (
-                Logged {
-                    value: Value::Null,
-                    truncated: false,
-                },
-                &value_text[4..],
-            )
         } else if value_text.starts_with('(') {
             let Some(close) = matching_paren(value_text) else {
                 break;
@@ -397,7 +386,26 @@ pub fn parse_logged(line: &str) -> Option<BTreeMap<u32, Logged>> {
                 &value_text[close + 1..],
             )
         } else {
-            break;
+            // A bare value, as drivers and application logs print numbers and
+            // booleans: everything up to the next comma. It means what its
+            // quoted form would, so `$2 = -1` is the text `-1`.
+            let end = value_text.find(',').unwrap_or(value_text.len());
+            let bare = value_text[..end].trim_end();
+            if bare.is_empty() {
+                break;
+            }
+            let value = if bare.eq_ignore_ascii_case("null") {
+                Value::Null
+            } else {
+                Value::Text(bare.to_string())
+            };
+            (
+                Logged {
+                    truncated: bare.ends_with("..."),
+                    value,
+                },
+                &value_text[end..],
+            )
         };
         values.entry(n).or_insert(logged);
         match after.trim_start().strip_prefix(',') {
@@ -812,6 +820,30 @@ mod tests {
         assert_eq!(v[&9].value, Value::Text("2025-06-30 00:00:00".into()));
         assert_eq!(v[&10].value, Value::Text("it's".into()));
         assert!(v.values().all(|l| !l.truncated));
+    }
+
+    #[test]
+    fn parses_unquoted_log_values() {
+        let line = "-- Parameters:  $1 = false, $2 = -1, $3 = 30, $4 = false, $5 = 1103, \
+                    $6 = 24830384725, $7 = 10427435251, $8 = null, $9 = 'quoted', $10 = nullable";
+        let v = parse_logged(line).unwrap();
+        let text = |s: &str| Value::Text(s.into());
+        assert_eq!(v[&1].value, text("false"));
+        assert_eq!(v[&2].value, text("-1"));
+        assert_eq!(v[&3].value, text("30"));
+        assert_eq!(v[&4].value, text("false"));
+        assert_eq!(v[&5].value, text("1103"));
+        assert_eq!(v[&6].value, text("24830384725"));
+        assert_eq!(v[&7].value, text("10427435251"));
+        assert_eq!(v[&8].value, Value::Null);
+        assert_eq!(v[&9].value, text("quoted"));
+        assert_eq!(v[&10].value, text("nullable"));
+        assert!(v.values().all(|l| !l.truncated));
+
+        let sql = "-- Parameters:  $1 = false, $2 = -1\nSELECT $1, $2";
+        let c = read_comments(sql);
+        assert_eq!(c.logged[&1].value, text("false"));
+        assert_eq!(c.logged[&2].value, text("-1"));
     }
 
     #[test]
